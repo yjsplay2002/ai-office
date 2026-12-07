@@ -261,7 +261,8 @@
   .scard .srole { font-size:11px; color:var(--dim); }
   .scard .sname { font:700 15px var(--serif); background:var(--well); border:var(--bd); border-radius:8px; padding:3px 8px; color:var(--text); }
   .scard .sdesc { font-size:12px; color:var(--dim); display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }
-  .scard .srow { display:flex; gap:8px; font-size:12px; color:var(--dim); }
+  .scard .srow { display:flex; flex-wrap:wrap; gap:8px; font-size:12px; color:var(--dim); }
+  .scard input.smodel { width:12em; max-width:100%; }
   .scard select { font:inherit; color:var(--text); background:var(--well); border:var(--bd); border-radius:8px; padding:2px 4px; }
   .scard .stok { font-size:11px; color:var(--dim); }
   .scard .sft { display:flex; justify-content:space-between; align-items:center; }
@@ -557,7 +558,7 @@ scene.fog = new THREE.Fog('#f6dcd4', 62, 150);
 // 직원 명단 = .claude/agents/*.md + pm. 알려진 역할은 시안 자리, 나머지는 빈 책상(EXTRA), 그것도 다 차면 라운지 소파.
 const agents = await (await fetch('/api/agents')).json();
 const pmInfo = (await (await fetch('/api/staff')).json())[0] || { name: '지휘' };
-const ROSTER = [{ name: 'pm', title: `PM 「${pmInfo.name}」`, sub: [pmInfo.model, pmInfo.effort].filter((x) => x && x !== 'inherit').join('·') || '메인 세션' }, ...agents.map((a) => ({ name: a.name, title: a.title || a.name, sub: [a.model, a.effort].filter(Boolean).join('·') }))];
+const ROSTER = [{ name: 'pm', title: `PM 「${pmInfo.name}」`, sub: [pmInfo.provider, pmInfo.model, pmInfo.effort].filter((x) => x && x !== 'inherit').join('·') || '메인 세션' }, ...agents.map((a) => ({ name: a.name, title: a.title || a.name, sub: [a.provider, a.model, a.effort].filter((v) => v && v !== 'inherit').join('·') }))];
 const ALIAS = { research: 'scout' };   // 플러그인 기본 팀의 research = 시안의 조사 스카우트
 // 1층: 대표는 한가운데, 왼쪽은 책상 격자(업무 공간), 오른쪽은 나무·라운지
 const SPOT = { ceo: [0, -.6, 0, 'ceo'], pm: [-3.4, -2.6, .3], scout: [-6.5, -5.6, .3, 'map'], plan: [-3.4, -5.6, .3, 'board'], dev: [-6.5, -2.6, .3, 'dual'], console: [-9.6, -2.6, .3, 'triple'], bm: [-6.5, .4, .3, 'ledger'], design: [-9.6, .4, .3, 'tablet'] };   // [x, z, 회전, 책상 종류]
@@ -2172,16 +2173,26 @@ function portraitsOf(list) {   // 작은 렌더러 하나로 모두 그리고 �
   r.dispose(); r.forceContextLoss();
 }
 let staffList = [];
+const staffOptions = (values, current, label) => [...new Set([...values, current])].map((v) =>
+  `<option value="${esc(v)}"${v === current ? ' selected' : ''}>${esc(label(v))}</option>`).join('');
+function modelFields(provider, { model, effort }) {
+  const codex = provider === 'codex';
+  const field = codex ? `<input class="smodel" value="${esc(model === 'inherit' ? '' : model)}" placeholder="CLI 기본 모델">`
+    : `<select class="smodel">${staffOptions(MODELS, model, (v) => v === 'inherit' ? '상속(기본)' : v)}</select>`;
+  const levels = codex ? EFFORTS.filter((v) => v !== 'max') : EFFORTS;
+  return `<label>모델 ${field}</label><label>노력 <select class="seffort">${staffOptions(levels, effort, (v) => v || '기본')}</select></label>`;
+}
 async function openStaff() {
   staffList = await (await fetch('/api/staff')).json();
   portraitsOf(staffList.map((x) => people.get(x.id)).filter(Boolean));
-  const sum = (v) => v ? v.in + v.write + v.cache + v.out : 0, opt = (list, v, label) => [...new Set([...list, v])].map((x) => `<option value="${esc(x)}"${x === v ? ' selected' : ''}>${esc(label(x))}</option>`).join('');
+  const sum = (v) => v ? v.in + v.write + v.cache + v.out : 0;
   $('scards').innerHTML = staffList.map((x) => {
     const u = lastUsage.find((r) => r.agent === x.id);
     return `<div class="scard" data-id="${esc(x.id)}"><img alt="" src="${portraits.get(x.id) || ''}"><div class="sinfo">
       <div class="srole">${esc(x.role)} · ${esc(x.id)}</div><input class="sname" maxlength="12" value="${esc(x.name)}" placeholder="표시 이름">
       <div class="sdesc">${esc(x.desc)}</div>
-      <div class="srow"><label>모델 <select class="smodel">${opt(MODELS, x.model, (m) => m === 'inherit' ? '상속(기본)' : m)}</select></label><label>노력 <select class="seffort">${opt(EFFORTS, x.effort, (m) => m || '기본')}</select></label></div>
+      <div class="srow"><label>실행 도구 <select class="sprovider">${staffOptions(['claude', 'codex'], x.provider, (v) => v === 'claude' ? 'Claude Code' : 'Codex')}</select></label></div>
+      <div class="srow model-fields">${modelFields(x.provider, x)}</div>
       <div class="stok">실제 모델 ${u?.model ? `<b>${esc(u.model)}</b>` : '아직 기록 없음'}</div>
       <div class="stok">${u ? `토큰 오늘 ${fmt(sum(u.today))} · 누적 ${fmt(sum(u.total))}` : '토큰 기록 없음'}</div>
       <div class="sft"><span class="err"></span><button class="primary" data-save>저장</button></div></div></div>`;
@@ -2190,12 +2201,20 @@ async function openStaff() {
 }
 $('staffbtn').onclick = openStaff;
 $('sclose').onclick = () => $('staffpage').classList.remove('on');
+$('scards').onchange = (e) => {
+  if (!e.target.matches('.sprovider')) return;
+  const card = e.target.closest('.scard'), provider = e.target.value;
+  const staff = staffList.find((s) => s.id === card.dataset.id);
+  card.querySelector('.model-fields').innerHTML = modelFields(provider, staff.profiles[provider]);
+};
 $('staffpage').onclick = async (e) => {
   if (e.target.id === 'staffpage') return $('staffpage').classList.remove('on');
   if (e.target.dataset.save == null) return;
   const card = e.target.closest('.scard'), id = card.dataset.id, old = staffList.find((x) => x.id === id), msg = card.querySelector('.err');
-  const now = { name: card.querySelector('.sname').value.trim(), model: card.querySelector('.smodel').value, effort: card.querySelector('.seffort').value };
+  const now = { name: card.querySelector('.sname').value.trim(), provider: card.querySelector('.sprovider').value,
+    model: card.querySelector('.smodel').value.trim() || 'inherit', effort: card.querySelector('.seffort').value };
   const change = Object.fromEntries(Object.entries(now).filter(([k, v]) => v !== old[k]));   // 바뀐 것만 보낸다
+  if (change.provider) Object.assign(change, { model: now.model, effort: now.effort });
   if (!Object.keys(change).length) { msg.className = 'ok'; msg.textContent = '바뀐 것 없음'; return; }
   e.target.disabled = true;
   const r = await fetch('/api/staff', { method: 'POST', body: JSON.stringify({ id, ...change }) });
@@ -2207,7 +2226,7 @@ $('staffpage').onclick = async (e) => {
   const q = people.get(id);   // 오피스 이름표·말풍선에 바로 반영
   if (q) {
     q.label = id === 'pm' ? `PM ${j.name}` : [j.role, j.name].filter(Boolean).join(' ');
-    q.sub = [j.model, j.effort].filter((v) => v && v !== 'inherit').join('·') || q.sub;
+    q.sub = [j.provider, j.model, j.effort].filter((v) => v && v !== 'inherit').join('·') || q.sub;
     q.tag.querySelector('b').innerHTML = `<i style="background:${q.c}"></i>${esc(q.label)}`;
     paint(id); refreshUsage();
   }

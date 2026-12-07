@@ -1,5 +1,5 @@
 // AI 오피스 서버: node tools/office.mjs [--replay tools/fixtures/demo-run.jsonl] [--port 4747]
-// 대시보드 지시 → `claude -p` (구독) → stream-json → SSE → 3D 오피스.
+// 팀원별 CLI 이벤트 → SSE → 3D 오피스.
 import http from 'node:http';
 import net from 'node:net';
 import { spawn, execFile } from 'node:child_process';
@@ -14,11 +14,12 @@ import { mediaFile, byteRange } from './files.mjs';
 import { telegramConfig, createTelegram } from './telegram.mjs';
 import { slackConfig, createSlack, writeApps } from './slack.mjs';
 import { loadLog, lastRun, noise, KEEP_LINES, SEND_LINES, slimLine, todoThread, linkAnswers, ANSWER_HEAD, keepRuns, tail, threadInfo as threadOf, staleSession } from './eventlog.mjs';
-import { readAgent, editAgent, readPm, editPm, pmArgs } from './staff.mjs';
+import { readAgent, editAgent, readPm, editPm } from './staff.mjs';
 import { updateTools } from './update.mjs';
 import { judgePrompt, parseVerdict } from './topic.mjs';
 import { createMapper, isResult } from './map.mjs';
 import { brief } from './brief.mjs';
+import { officeTeam, executable, cliArgs, codexEvents } from './team.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
@@ -96,8 +97,20 @@ const busy = () => runs.size > 0;
 // title: 목록에 보일 작업 제목(없으면 프롬프트에서), from: 새 주제로 갈라져 나온 원래 스레드, shown: 슬랙에 보일 짧은 글(댓글)
 // agent: 이 실행을 PM 대신 그 팀원으로 돌린다(슬랙에서 팀원 봇을 멘션해 직접 시킨 일).
 function startRun(prompt, { thread, resume, title, from, shown, agent, comments, slackShown } = {}) {
-  if (agent && !agents().some((a) => a.name === agent && /^[\w-]+$/.test(a.name))) agent = undefined;   // 명령줄에 실리니 아는 팀원 이름만
+  const team = officeTeam(root);
+  if (agent && !team.has(agent)) throw new Error('등록되지 않은 팀원');
   if (thread != null && !replay) try { const all = todos(); seenChecks(all.filter((t) => !t.done && t.type === '확인' && todoThread(t, history, all) === thread).map((t) => t.id), '스레드에서 이어 감'); } catch {}
+  const member = team.get(agent || 'pm');
+  const provider = member.provider || 'claude';
+  const mixed = [...team.values()].some((a) => a.provider === 'codex');
+  let context = '';
+  if (resume && thread != null) {
+    const previous = threadInfo(thread);
+    if ((previous.provider || 'claude') !== provider || (previous.agent || undefined) !== agent) {
+      context = threadContext(previous) + '\n\n';
+      resume = undefined;
+    }
+  }
   const id = nextRun++, before = todoIds();
   if (slackShown !== '') slack?.runStarted({ id, thread: thread ?? id, prompt, title, from, shown: slackShown ?? shown });
   if (replay) {
@@ -119,32 +132,24 @@ function startRun(prompt, { thread, resume, title, from, shown, agent, comments,
   // Prompt goes through stdin so Korean text and quotes never touch the shell.
   const base = path.join(runDir, String(id));
   const out = openSync(base + '.jsonl', 'a'), err = openSync(base + '.err', 'a');
-  const shell = !claudeExe && process.platform === 'win32', q = (a) => (shell ? `"${a}"` : a);   // cmd needs the quotes
-  // 토큰·안전: 개인 MCP 커넥터(메일·슬랙·드라이브 등)와 전역 스킬은 bypassPermissions 실행에 싣지 않는다.
-  // 그래서 대시보드에서 도는 브라우저 담당은 CLI 브라우저 도구(Bash)를 써야 한다.
-  const args = ['-p', '--output-format', 'stream-json', '--verbose', '--strict-mcp-config', '--disable-slash-commands', '--permission-mode', 'bypassPermissions', ...(resume ? ['--resume', resume] : []), ...(agent ? ['--agent', agent, ...pmArgs({ effort: agents().find((a) => a.name === agent).effort })] : pmArgs(pmConf())),   // PM 모델·노력: .claude/ai-office.json(직원 관리), 실행마다 다시 읽음
-    '--allowedTools', q('WebSearch,WebFetch,Bash(git add:*),Bash(git commit:*),Bash(git status:*),Bash(git log:*),Bash(git diff:*)'),
-    // Telegram plugin tools are blocked: the office reaches its owner only through its own bot (tools/tg-send.mjs).
-    '--disallowedTools', q('mcp__plugin_telegram_telegram')];
-  // 윈도: detached면 콘솔이 없어 windowsHide가 안 먹고, claude가 띄우는 명령(Bash·훅)마다 cmd 창이 뜬다.
-  // 그래서 detached node가 claude를 숨긴 콘솔로 띄운다(claude 아래 명령은 그 숨은 콘솔을 같이 씀).
-  const [cmd, argv] = claudeExe ? [process.execPath, ['-e', "const c=require('child_process').spawn(process.argv[1],process.argv.slice(2),{stdio:'inherit',windowsHide:true});c.on('error',()=>process.exit(1));c.on('exit',(n)=>process.exit(n??1))", claudeExe, ...args]] : [claudeExe || 'claude', args];
-  const child = spawn(cmd, argv,
-    { cwd: root, shell, detached: true, windowsHide: true, stdio: ['pipe', out, err], env: { ...process.env, OFFICE_RUN: '1', CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1' } });   // -p는 답이 끝나면 백그라운드 팀원을 ~10분 뒤 끊는다: 팀원은 포그라운드로
+  const argv = [path.join(here, 'team.mjs'), agent || 'pm', '--office-json'];
+  if (resume) argv.push(resume);
+  const child = spawn(process.execPath, argv, {
+    cwd: root, detached: true, windowsHide: true, stdio: ['pipe', out, err],
+    env: { ...process.env, OFFICE_RUN: '1' },
+  });
   closeSync(out); closeSync(err);
   child.on('error', () => {});   // a spawn failure shows up as an already-dead pid below
+  child.stdin.on('error', () => {});   // 자식이 바로 죽으면 EPIPE가 나도 서버는 살린다
   const lastDev = resume && !agent && threads.lastDev(resume);
-  const reuseDev = resume && !agent ? '\n\n같은 기능의 작은 후속 수정이면 이 PM 세션의 직전 dev' + (lastDev ? ' (agentId ' + lastDev + ')' : '') + '에게 SendMessage해 이어 간다. 인계 기록을 남기고 끝낸 단계거나 재개할 수 없으면 board/dev/ 기록으로 새 dev를 부른다.' : '';
-  child.stdin.end(prompt + threadTodoNote(thread) + reuseDev);   // 화면·슬랙에는 prompt만 보인다
+  const reuseDev = resume && !agent && !mixed ? '\n\n같은 기능의 작은 후속 수정이면 이 PM 세션의 직전 dev' + (lastDev ? ' (agentId ' + lastDev + ')' : '') + '에게 SendMessage해 이어 간다. 인계 기록을 남기고 끝낸 단계거나 재개할 수 없으면 board/dev/ 기록으로 새 dev를 부른다.' : '';
+  child.stdin.end(context + prompt + threadTodoNote(thread) + reuseDev);   // 화면·슬랙에는 prompt만 보인다
   child.unref();
   const meta = { id, pid: child.pid, prompt, t: Date.now(), before, thread, title, from, agent, comments };
   writeFileSync(base + '.json', JSON.stringify(meta));
   attach(meta);
 }
 
-// The npm claude.cmd shim drops its output when detached on Windows, so run the real exe when it can be found.
-const claudeExe = process.platform !== 'win32' ? null : (process.env.PATH || '').split(path.delimiter)
-  .map((d) => path.join(d, 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe')).find((p) => existsSync(p)) || null;
 const ACT = { read: '읽음', search: '조사', run: '실행', write: '산출물' };   // office.html의 TACT와 같게
 const RUN_FILES = ['.json', '.jsonl', '.err', '.jsonl.t', '.err.t'];
 const alive = (pid) => { if (!pid) return false; try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
@@ -216,7 +221,7 @@ function attach({ id, pid, prompt, t: started, before = [], thread, title, from,
         send({ ...obj, _t: ts });
         if (fresh) progress(obj, ts);
         // 직원별 토큰은 이 오피스가 띄운 세션만 센다(같은 폴더의 다른 Claude 작업과 섞이지 않게). tools/usage.mjs가 읽는다.
-        if (fresh && obj.type === 'system' && obj.subtype === 'init' && obj.session_id) appendFileSync(path.join(runDir, 'sessions.txt'), obj.session_id + '\n');
+        if (fresh && !agent && obj.type === 'system' && obj.subtype === 'init' && obj.provider !== 'codex' && obj.session_id) appendFileSync(path.join(runDir, 'sessions.txt'), obj.session_id + '\n');
         if (fresh && isResult(obj)) {   // 텔레그램도 한 번만: 최종 보고를 그 보고가 실린 TODO(버튼 포함)와 한 메시지로
           const ids = reportTodo(id, prompt, obj, before, thread ?? id, done), msg = `${obj.is_error ? '⚠️ 최종 보고 (오류)' : '✅ 최종 보고'}\n${String(obj.result || '').trim().slice(0, 600)}`;
           const list = todos().filter((t) => ids.includes(t.id)), fresh = list.filter((t) => !seenTodos?.has(t.id));
@@ -351,13 +356,21 @@ const threadContext = (th) => `[원래 지시]\n${th.prompt}` + (th.last ? `\n\n
 const pmFile = path.join(root, '.claude', 'ai-office.json');
 const pmConf = () => readPm(existsSync(pmFile) ? readFileSync(pmFile, 'utf8') : '');
 function staff() {
-  const pm = pmConf();
-  return [{ id: 'pm', role: 'PM', name: pm.name, desc: '메인 세션. 대표 지시를 받아 팀원에게 나눠 맡긴다.', model: pm.model, effort: pm.effort },
-    ...agents().map((a) => readAgent(readFileSync(a.file, 'utf8'), a.name))];
+  const profiles = (read) => ({ ...read(), provider: read().provider || 'claude',
+    profiles: Object.fromEntries(['claude', 'codex'].map((key) => {
+      const { model, effort } = read(key);
+      return [key, { model, effort }];
+    })) });
+  const config = existsSync(pmFile) ? readFileSync(pmFile, 'utf8') : '';
+  return [{ id: 'pm', role: 'PM', desc: '대표 지시를 받아 팀원에게 나눠 맡긴다.', ...profiles((key) => readPm(config, key)) },
+    ...agents().map((a) => {
+      const text = readFileSync(a.file, 'utf8');
+      return profiles((key) => readAgent(text, a.name, key));
+    })];
 }
 // change = { id, model, effort, name }; id must be pm or an agent listed in .claude/agents (the file path comes from that listing).
-function saveStaff({ id, model, effort, name }) {
-  const change = { model, effort, name };
+function saveStaff({ id, provider, model, effort, name }) {
+  const change = { provider, model, effort, name };
   if (id === 'pm') { mkdirSync(path.dirname(pmFile), { recursive: true }); writeFileSync(pmFile, editPm(existsSync(pmFile) ? readFileSync(pmFile, 'utf8') : '', change)); }
   else {
     const a = agents().find((x) => x.name === id);
@@ -369,13 +382,10 @@ function saveStaff({ id, model, effort, name }) {
 }
 
 function agents() {
-  const dir = path.join(root, '.claude', 'agents');
-  if (!existsSync(dir)) return [];
-  return readdirSync(dir).filter((f) => f.endsWith('.md')).map((f) => {
-    const fm = (readFileSync(path.join(dir, f), 'utf8').match(/^---\r?\n([\s\S]*?)\r?\n---/) || [])[1] || '';
-    const get = (k) => (fm.match(new RegExp(`^${k}:\\s*(.*)$`, 'm')) || [])[1]?.trim() || '';
-    return { file: path.join(dir, f), name: get('name') || f.replace(/\.md$/, ''), title: get('description').split('.')[0], model: get('model'), effort: get('effort') };
-  });
+  const team = officeTeam(root);
+  team.delete('pm');
+  return [...team.values()].map(({ id, file, title, provider = 'claude', model, effort }) =>
+    ({ file, name: id, title, provider, model, effort }));
 }
 
 // 한 폴더에 파일이 BOARD_DIR_MAX개 넘으면(영상 프레임·캐시) 목록에서 뺀다: biz-ops board/의 프레임 2만여 장을 15초마다 훑어 /api/board가 5초 걸렸다.
@@ -530,13 +540,31 @@ const closedNow = new Set();
 function judgeTopic(subject, lines) {
   if (replay || !subject) return Promise.resolve(null);
   return new Promise((done) => {
-    const child = spawn(claudeExe || 'claude', ['-p', '--model', 'haiku', '--output-format', 'text', '--strict-mcp-config', '--disable-slash-commands'],
-      { cwd: os.tmpdir(), shell: !claudeExe && process.platform === 'win32', windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+    const pm = pmConf(), codex = pm.provider === 'codex';
+    let cmd, args;
+    try {
+      const [exe, ...prefix] = executable(pm.provider || 'claude');
+      cmd = exe;
+      args = codex ? [...prefix, ...cliArgs({ ...pm, tools: 'Read', effort: 'low' }, {}).slice(0, -1), '--ephemeral', '-']
+        : [...prefix, '-p', '--model', 'haiku', '--output-format', 'text', '--strict-mcp-config', '--disable-slash-commands'];
+    } catch { return done(null); }
+    const child = spawn(cmd, args, { cwd: os.tmpdir(), windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
     let out = '';
     const timer = setTimeout(() => child.kill(), 90e3);
-    child.stdout.on('data', (d) => { out += d; });
+    child.stdout.setEncoding('utf8').on('data', (d) => { out += d; });
     child.on('error', () => {});
-    child.on('close', () => { clearTimeout(timer); let v = null; try { v = parseVerdict(out, lines.length); } catch {} done(v); });
+    child.on('close', () => {
+      clearTimeout(timer);
+      try {
+        if (codex) {
+          const translate = codexEvents();
+          const result = out.trim().split(/\r?\n/).flatMap((line) => translate(JSON.parse(line))).find(isResult);
+          out = result && !result.is_error ? result.result : '';
+        }
+        done(parseVerdict(out, lines.length));
+      } catch { done(null); }
+    });
+    child.stdin.on('error', () => {});
     child.stdin.end(judgePrompt(subject, lines));
   });
 }
@@ -660,7 +688,7 @@ const server = http.createServer(async (req, res) => {
       const live = records.some(([id]) => runs.has(Number(id)));
       return json(res, 200, { usage: threadUsage(root, records.map(([, r]) => r), Date.now(), live), pending: threads.pending(thread).length });
     }
-    if (p === '/api/usage') return json(res, 200, usage(root));
+    if (p === '/api/usage') return json(res, 200, usage(root, new Date(), Object.values(threads.state.runs)));
     if (p === '/api/brief') return json(res, 200, boardBrief());
     if (p === '/api/agents') return json(res, 200, agents().map(({ file, ...a }) => a));
     if (p === '/api/staff' && req.method === 'GET') return json(res, 200, staff());
@@ -714,7 +742,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && p === '/api/staff') {
       const b = await body(req), str = (v) => (v === undefined ? undefined : String(v));
-      try { return json(res, 200, saveStaff({ id: String(b.id || ''), model: str(b.model), effort: str(b.effort), name: str(b.name) })); } catch (err) { return json(res, 400, { error: err.message }); }
+      try { return json(res, 200, saveStaff({ id: String(b.id || ''), provider: str(b.provider), model: str(b.model), effort: str(b.effort), name: str(b.name) })); } catch (err) { return json(res, 400, { error: err.message }); }
     }
     if (req.method === 'POST' && p === '/api/todo') {
       const { id, answer, note, files, dismiss: drop } = await body(req);

@@ -4,6 +4,7 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { checkProvider, checkCodexModel, checkCodexEffort, editPm } from '../../tools/staff.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const tpl = path.join(here, 'templates');
@@ -42,37 +43,45 @@ export function normalize(a) {
     if (!/^[a-z][a-z0-9-]{0,30}$/.test(r.name || '')) throw new Error(`역할 이름은 영문 소문자·숫자·-만: ${r.name}`);
     if (!LEVELS[r.level]) throw new Error(`${r.name}: level은 full | partial | human`);
     const t = existsSync(path.join(tpl, 'roles', r.name + '.md')) ? frontmatter(readFileSync(path.join(tpl, 'roles', r.name + '.md'), 'utf8')) : null;
-    const model = r.model || t?.fm.model || 'sonnet', effort = r.effort || t?.fm.effort || 'medium';
-    if (!MODELS.includes(model)) throw new Error(`${r.name}: model은 ${MODELS.join(' | ')}`);
-    if (!EFFORTS.includes(effort)) throw new Error(`${r.name}: effort는 ${EFFORTS.join(' | ')}`);
+    const provider = checkProvider(r.provider), codex = provider === 'codex';
+    const model = r.model || (codex ? 'inherit' : t?.fm.model || 'sonnet');
+    const effort = r.effort || (codex ? '' : t?.fm.effort || 'medium');
+    if (codex) { checkCodexModel(model); checkCodexEffort(effort); }
+    else {
+      if (!MODELS.includes(model)) throw new Error(`${r.name}: model은 ${MODELS.join(' | ')}`);
+      if (!EFFORTS.includes(effort)) throw new Error(`${r.name}: effort는 ${EFFORTS.join(' | ')}`);
+    }
     const description = (r.description || t?.fm.description || '').replace(/\s+/g, ' ').trim();
     if (!description) throw new Error(`${r.name}: 템플릿에 없는 역할은 description이 필요`);
     // frontmatter에 따옴표 없이 들어가고 대시보드가 그 줄을 그대로 읽으므로 YAML을 깨는 글자는 받지 않는다.
     if (/: | #|^[[{>|*&!%@`'"-]/.test(description)) throw new Error(`${r.name}: description에 ": ", " #" 또는 맨 앞 특수문자는 쓸 수 없음`);
-    return { name: r.name, level: r.level, model, effort, description, title: description.split('.')[0],
+    if (r.name === 'pm') throw new Error('pm은 예약된 역할 이름');
+    return { name: r.name, level: r.level, provider, model, effort, description, title: description.split('.')[0],
       tools: r.tools || t?.fm.tools || DEFAULT_TOOLS, body: (t?.body.trim() || `너는 ${description.split('.')[0]} 담당이다. 결과는 \`board/${r.name}/YYYY-MM-DD-<주제>.md\`에 쓴다.`) + (r.body ? `\n\n${r.body.trim()}` : '') };
   });
   if (new Set(roles.map((r) => r.name)).size !== roles.length) throw new Error('역할 이름이 겹침');
-  return { business: String(a.business || '').trim() || '(미정)', areas: [].concat(a.areas || []).join(', ') || '(미정)', roles, telegram: !!a.telegram, slack: !!a.slack, dashboard: a.dashboard !== false || !!a.slack };   // 슬랙은 대시보드 서버가 잇는다
+  const pmConfig = a.pm ? editPm('{}', a.pm) : null;
+  return { business: String(a.business || '').trim() || '(미정)', areas: [].concat(a.areas || []).join(', ') || '(미정)', pmConfig, roles, telegram: !!a.telegram, slack: !!a.slack, dashboard: a.dashboard !== false || !!a.slack };   // 슬랙은 대시보드 서버가 잇는다
 }
 
 export function agentFile(r) {
-  return `---\nname: ${r.name}\ndescription: ${r.description}\ntools: ${r.tools}\nmodel: ${r.model}\neffort: ${r.effort}\n---\n\n${r.body}\n\n${DELEGATION[r.level]}\n\n${OUTPUT}\n`;
+  const runtime = r.provider === 'codex' ? `provider: codex\ncodex_model: ${r.model}${r.effort ? '\ncodex_effort: ' + r.effort : ''}` : `model: ${r.model}\neffort: ${r.effort}`;
+  return `---\nname: ${r.name}\ndescription: ${r.description}\ntools: ${r.tools}\n${runtime}\n---\n\n${r.body}\n\n${DELEGATION[r.level]}\n\n${OUTPUT}\n`;
 }
 
 export function pmFile(c) {
-  const rows = c.roles.map((r) => `| \`${r.level === 'human' ? '대표' : r.name}\` | ${r.title} | ${LEVELS[r.level]} | ${r.level === 'human' ? '—' : `${r.model} / ${r.effort}`} |`);
+  const rows = c.roles.map((r) => `| \`${r.level === 'human' ? '대표' : r.name}\` | ${r.title} | ${LEVELS[r.level]} | ${r.level === 'human' ? '—' : `${r.provider === 'codex' ? 'Codex · ' : ''}${r.model} / ${r.effort || '기본'}`} |`);
   const table = ['| 담당 | 하는 일 | 위임 수준 | 모델 / effort |', '|---|---|---|---|', ...rows].join('\n');
   const telegram = c.telegram ? '- 대표와의 텔레그램 채널은 오피스 전용 봇 하나뿐이다(`.office-telegram.env`). 텔레그램 플러그인 도구는 쓰지 않는다. 대표가 이미지·파일을 텔레그램으로 달라고 하면 `node tools/tg-send.mjs "설명" 파일1 파일2 …`로 보낸다(이미지는 10장씩 앨범). 새 TODO와 최종 보고는 대시보드 서버가 알아서 보낸다.' : '';
   const slack = c.slack ? '- 대표와는 오피스 슬랙 채널로도 이어진다(`.office-slack.env`). 대시보드 스레드가 그 채널의 슬랙 스레드로 그대로 올라가고, 새 TODO·최종 보고도 대시보드 서버가 그 스레드에 알아서 보낸다. 슬랙 MCP 도구로 대표에게 따로 보내지 않는다.' : '';
-  const dash = c.dashboard ? '\n## 대시보드\n`node tools/office.mjs` → http://127.0.0.1:4747 . 대시보드에서 내린 지시와 TODO 답은 각각 `claude -p` PM 세션으로 바로 시작된다. 팀원 책상은 `.claude/agents/*.md`에서 자동으로 배치된다.\n' : '';
-  return readFileSync(path.join(tpl, 'CLAUDE.md'), 'utf8')
+  const dash = c.dashboard ? '\n## 대시보드\n`node tools/office.mjs` → http://127.0.0.1:4747 . 대시보드에서 내린 지시와 TODO 답은 담당자에게 지정한 CLI로 실행된다. 팀원 책상은 `.claude/agents/*.md`에서 자동으로 배치된다.\n' : '';
+  return readFileSync(path.join(tpl, 'CLAUDE.md'), 'utf8').replace(/\r\n/g, '\n')
     .replace('{{BUSINESS}}', () => c.business).replace('{{AREAS}}', () => c.areas).replace('{{ROLES}}', () => table)
     .replace('{{TELEGRAM}}\n', () => (telegram ? telegram + '\n' : '')).replace('{{SLACK}}\n', () => (slack ? slack + '\n' : '')).replace('{{DASHBOARD}}\n', () => dash);
 }
 
 const AGENTS_HEAD = `<!-- /ai-office:init 이 CLAUDE.md와 같은 내용으로 만든 Codex용 사본. 규칙을 바꾸면 두 파일을 같이 고친다. -->
-> Codex에서: 팀원 지시서는 \`.claude/agents/<역할>.md\`다. 하위 에이전트를 띄울 수 있으면 그 파일 본문을 지시로 넘기고, 없으면 그 역할의 규칙과 위임 수준대로 직접 한다. 실시간 대시보드(\`tools/office.mjs\`)는 Claude Code(\`claude -p\`) 전용이다.
+> Codex 대화에서 팀원에게 맡길 때는 아래 팀 배정 규칙을 따른다.
 
 `;
 
@@ -96,6 +105,7 @@ export function scaffold(answers, target, overwrite = []) {
   const pm = pmFile(c);
   put('CLAUDE.md', pm);
   put('AGENTS.md', AGENTS_HEAD + pm);
+  if (c.pmConfig) put('.claude/ai-office.json', c.pmConfig);
   for (const r of c.roles) if (r.level !== 'human') put(`.claude/agents/${r.name}.md`, agentFile(r));
   for (const f of ['todos.md', 'decisions.md', 'log.md']) put(`board/${f}`, readFileSync(path.join(tpl, 'board', f), 'utf8'));
   for (const r of c.roles) if (r.level !== 'human') put(`board/${r.name}/.gitkeep`, '');
@@ -113,7 +123,9 @@ export function scaffold(answers, target, overwrite = []) {
     else { writeFileSync(sp, JSON.stringify(merged, null, 2) + '\n'); log.push('병합 .claude/settings.json'); }
   } else put('.claude/settings.json', JSON.stringify(add, null, 2) + '\n');
 
-  if (c.dashboard || c.telegram) {
+  if (!c.dashboard && !c.telegram) {
+    for (const file of ['team.mjs', 'staff.mjs', 'map.mjs']) put('tools/' + file, readFileSync(path.join(pluginTools, file)));
+  } else {
     const copy = (rel) => {
       const src = path.join(pluginTools, rel);
       if (statSync(src).isDirectory()) return readdirSync(src).forEach((f) => copy(path.join(rel, f)));

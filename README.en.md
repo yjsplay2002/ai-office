@@ -36,7 +36,7 @@ In ai-office, the PM takes your instructions and assigns work to the team. Each 
 
 ### 1. Set up a team through an interview (`/ai-office:init`)
 
-Describe your product in a sentence and list the main areas of work. The init skill proposes a team in a table. You can change each role's delegation level, model (`opus`, `sonnet`, or `haiku`), and effort level.
+Describe your product in a sentence and list the main areas of work. The init skill proposes a team in a table. Choose a CLI, model and effort for the PM and each team member, and set the delegation level for each role.
 
 | Example role | Work | Default model |
 |---|---|---|
@@ -96,7 +96,7 @@ Agents save their work to `board/<role>/<date>-<topic>.md`. Decisions go into `b
 
 ## Dashboard tour
 
-Run `node tools/office.mjs` to open the local dashboard at http://127.0.0.1:4747. When you send an instruction, it starts a PM session through `claude -p`. The floating-island office shows the team's progress as it happens.
+Run `node tools/office.mjs` to open the local dashboard at http://127.0.0.1:4747. When you send an instruction, it starts a PM session with the CLI assigned to the PM. The floating-island office shows the team's progress as it happens.
 
 ### 3D office
 
@@ -118,7 +118,7 @@ Click a team member to see their work history in order: instructions, research, 
 ### Threads
 
 - Each task has a thread. Its title describes the work.
-- When you answer a TODO, work continues in the thread that raised it. If your answer starts a different task, such as asking for a marketing plan in a launch thread, haiku checks it and starts a new thread. This costs about $0.002 per batch of answers.
+- When you answer a TODO, work continues in the thread that raised it. If your answer starts a different task, such as asking for a marketing plan in a launch thread, the PM’s CLI checks it and starts a new thread. A Claude PM uses Haiku for this check, and a Codex PM uses its configured model.
 - Open a thread to read the conversation between you, the PM, and the team in order. Add a comment and the PM continues with that context. Final reports stay in the thread too; there is no separate report inbox.
 - Click "Close" (`종료`) to stop work in progress. This also removes pending TODOs from that thread. Use "Reopen" (`다시 열기`) to open it again.
 - Pending TODO cards also appear inside the thread, where you can answer them. Cards in your TODO queue show task titles. The "Thread" (`스레드`) button opens the related conversation. To close an unneeded TODO without answering, click "Delete" (`지우기`) twice.
@@ -139,7 +139,7 @@ The right panel keeps the conversation between the PM and the team. It renders M
 
 ### Staff management
 
-See each team member's portrait, role, name, model, effort level, and token usage. The table below shows usage for today, the past 7 days, and all time. Changes go into `.claude/agents/*.md`, or `.claude/ai-office.json` for the PM, and take effect on the next run.
+In **Staff management → 실행 도구**, select Claude Code or Codex for each person and save. For example, a Claude PM can assign development to a Codex worker and receive the report in the same thread. Install and sign in to both CLIs. From the project directory, `node tools/team.mjs pm "Ask dev to run the tests"` uses the same team. Use `dev` in place of `pm` to reach the developer directly. The table below shows usage for today, the past 7 days, and all time. Changes go into `.claude/agents/*.md`, or `.claude/ai-office.json` for the PM, and take effect on the next run.
 
 ![The staff management screen](docs/readme/staff.png)
 
@@ -182,7 +182,7 @@ To try a local copy, replace `<owner>/ai-office` with the path to this repositor
 3. Start the dashboard:
 
    ```
-   node tools/office.mjs                                          # http://127.0.0.1:4747; instructions run claude -p and use your subscription
+   node tools/office.mjs                                          # http://127.0.0.1:4747; runs the assigned CLI
    node tools/office.mjs --replay tools/fixtures/demo-run.jsonl   # Replay a demo without using your subscription
    ```
 
@@ -212,11 +212,11 @@ Init asks before overwriting existing files, so you can run it again safely.
 ## Safety and permissions
 
 - The server listens only on 127.0.0.1. The document viewer can read only files inside `board/`. HTML and SVG previews open in a sandbox.
-- The dashboard runs the PM with `--permission-mode bypassPermissions`. Use it only in projects you trust.
-- Dashboard sessions use `--strict-mcp-config --disable-slash-commands` to keep MCP servers and skills out of the run. This reduces token use and keeps personal connectors out of sessions that bypass permissions. The dashboard's browser agent (`console`) needs a CLI browser tool it can call through Bash. Interactive Claude Code sessions keep using your usual MCP servers and skills.
+- Dashboard Claude sessions run with `--permission-mode bypassPermissions`. Use it only in projects you trust.
+- Dashboard Claude sessions use `--strict-mcp-config --disable-slash-commands` to keep MCP servers and skills out of the run. This reduces token use and keeps personal connectors out of sessions that bypass permissions. The dashboard's browser agent (`console`) needs a CLI browser tool it can call through Bash. Interactive Claude Code sessions keep using your usual MCP servers and skills.
 - Init does not enable permission bypass in `.claude/settings.json`. In interactive sessions, Bash calls from `dev` and `console` ask for approval.
 - Dashboard agents run in the foreground with the PM. `claude -p` stops background tasks about 10 minutes after the PM finishes its response.
-- Codex users can use `AGENTS.md`, the agent definitions, and `board/`. The live dashboard supports only `claude -p`.
+- Codex sessions use `codex exec --json`, CLI authentication and a workspace sandbox with user configuration excluded. Follow-ups resume the same role and CLI. Changing CLI starts a fresh session with the original instruction and latest report.
 
 ## Telegram notifications (optional)
 

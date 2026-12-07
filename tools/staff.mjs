@@ -14,6 +14,30 @@ export function checkName(name) {
 }
 export function checkModel(m) { if (!MODELS.includes(m)) throw new Error(`모델은 ${MODELS.join(' / ')} 중 하나`); return m; }
 export function checkEffort(e) { if (!EFFORTS.includes(e)) throw new Error(`노력 수준은 ${EFFORTS.filter(Boolean).join(' / ')} 또는 기본`); return e; }
+export function checkProvider(value = 'claude') {
+  if (!['claude', 'codex'].includes(value)) throw new Error('실행 도구는 claude 또는 codex');
+  return value;
+}
+export function checkCodexModel(value) {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$/.test(value)) throw new Error('Codex 모델 ID를 확인하세요');
+  return value;
+}
+export function checkCodexEffort(value) {
+  if (value === 'max') throw new Error('Codex 노력 수준은 xhigh 이하입니다');
+  return checkEffort(value);
+}
+
+function runtimeFields(provider, get) {
+  if (checkProvider(provider) === 'claude') return { model: get('model') || 'inherit', effort: get('effort') || '' };
+  return { provider, model: get('codex_model') || 'inherit', effort: get('codex_effort') || '' };
+}
+
+function changeRuntime(provider, change, set) {
+  const codex = checkProvider(change.provider ?? provider) === 'codex';
+  if (change.provider !== undefined) set('provider', change.provider);
+  if (change.model !== undefined) set(codex ? 'codex_model' : 'model', codex ? checkCodexModel(change.model) : checkModel(change.model));
+  if (change.effort !== undefined) set(codex ? 'codex_effort' : 'effort', codex ? checkCodexEffort(change.effort) : checkEffort(change.effort));
+}
 
 // "개발 「빌드」. 웹 게임을…" -> { role: '개발', name: '빌드', rest: '웹 게임을…' }. 「」가 없으면 첫 낱말이 역할.
 export function splitDesc(desc) {
@@ -30,11 +54,11 @@ export function withName(line, name) {
   return line.replace(/^(description:\s*["']?)([^\s.,"']+)/, `$1$2 「${name}」`);
 }
 
-export function readAgent(text, id) {
+export function readAgent(text, id, provider) {
   const m = FM.exec(text) || [, , ''];
   const get = (k) => (m[2].match(new RegExp(`^${k}:\\s*(.*)$`, 'm')) || [])[1]?.trim() || '';
   const d = splitDesc(get('description'));
-  return { id, role: d.role, name: d.name, desc: d.rest.split(/(?<=[.!?。])\s/)[0] || '', model: get('model') || 'inherit', effort: get('effort') };
+  return { id, role: d.role, name: d.name, desc: d.rest.split(/(?<=[.!?。])\s/)[0] || '', ...runtimeFields(provider || get('provider') || 'claude', get) };
 }
 
 // change = { model?, effort?, name? } (undefined = leave as is). Returns the new file text.
@@ -49,11 +73,9 @@ export function editAgent(text, change) {
     if (!v) { if (i >= 0) lines.splice(i, 1); return; }   // 기본으로: 줄을 뺀다
     if (i >= 0) lines[i] = `${k}: ${v}`; else lines.push(`${k}: ${v}`);
   };
-  if (change.model !== undefined) {
-    const v = checkModel(change.model);
-    if (!(v === 'inherit' && at('model') < 0)) set('model', v);   // 줄이 없을 때 inherit이면 그대로(이미 상속)
-  }
-  if (change.effort !== undefined) set('effort', checkEffort(change.effort));
+  changeRuntime(readAgent(text).provider, change, (key, value) => {
+    if (value !== 'inherit' || at(key) >= 0) set(key, value);
+  });
   if (change.name !== undefined) {
     const v = checkName(change.name), i = at('description');
     if (i < 0) throw new Error('description 줄이 없어 이름을 넣을 수 없음');
@@ -63,17 +85,16 @@ export function editAgent(text, change) {
 }
 
 // PM 설정 파일 내용(없거나 깨졌으면 기본값) / 고친 내용
-export function readPm(text) {
+export function readPm(text, provider) {
   let o = {};
   try { o = JSON.parse(text || '{}').pm || {}; } catch {}
-  return { ...PM_DEFAULT, ...Object.fromEntries(Object.entries(o).filter(([k]) => k in PM_DEFAULT)) };
+  return { name: o.name || PM_DEFAULT.name, ...runtimeFields(provider || o.provider, (k) => o[k]) };
 }
 export function editPm(text, change) {
   let all = {};
   try { all = JSON.parse(text || '{}'); } catch {}
-  const pm = readPm(text);
-  if (change.model !== undefined) pm.model = checkModel(change.model);
-  if (change.effort !== undefined) pm.effort = checkEffort(change.effort);
+  const pm = { ...PM_DEFAULT, ...all.pm };
+  changeRuntime(pm.provider, change, (key, value) => { pm[key] = value; });
   if (change.name !== undefined) pm.name = checkName(change.name);
   return JSON.stringify({ ...all, pm }, null, 2) + '\n';
 }

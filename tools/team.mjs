@@ -1,0 +1,213 @@
+// Run an office role with its configured CLI. The dashboard consumes JSONL;
+// interactive PMs use the same entry point and receive the final report on stdout.
+import { spawn } from 'node:child_process';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import { readAgent, readPm, pmArgs, checkCodexModel, checkCodexEffort } from './staff.mjs';
+import { isResult } from './map.mjs';
+
+export function officeTeam(root) {
+  const config = path.join(root, '.claude', 'ai-office.json');
+  const team = new Map([['pm', { ...readPm(existsSync(config) ? readFileSync(config, 'utf8') : ''), id: 'pm' }]]);
+  const dir = path.join(root, '.claude', 'agents');
+  for (const file of existsSync(dir) ? readdirSync(dir) : []) {
+    if (!file.endsWith('.md')) continue;
+    const text = readFileSync(path.join(dir, file), 'utf8');
+    const fm = /^---\r?\n([\s\S]*?)\r?\n---\s*/.exec(text);
+    const id = fm?.[1].match(/^name:[ \t]*(\S+)[ \t]*$/m)?.[1] || file.slice(0, -3);
+    if (!/^[\w-]+$/.test(id) || id === 'pm') continue;
+    const title = fm?.[1].match(/^description:[ \t]*(.*)$/m)?.[1].trim().split('.')[0] || '';
+    team.set(id, { ...readAgent(text, id), title, file: path.join(dir, file), body: text.slice(fm?.[0].length || 0),
+      tools: fm?.[1].match(/^tools:[ \t]*(.*)$/m)?.[1] });
+  }
+  return team;
+}
+
+// npm's Windows .cmd shims interpolate their arguments through cmd.exe.
+// Use the executable or Node entry point directly, including paths with spaces.
+export function executable(name) {
+  if (process.platform !== 'win32') return [name];
+  for (const raw of (process.env.PATH || '').split(path.delimiter).filter(Boolean)) {
+    const dir = raw.replace(/^"|"$/g, '');
+    const pkg = path.join(dir, 'node_modules', name === 'codex' ? '@openai/codex' : '@anthropic-ai/claude-code');
+    const exe = path.join(dir, name + '.exe');
+    if (existsSync(exe)) return [exe];
+    const native = path.join(pkg, 'bin', name + '.exe');
+    if (existsSync(native)) return [native];
+    const entry = path.join(pkg, name === 'codex' ? 'bin/codex.js' : 'cli.js');
+    if (existsSync(entry)) return [process.execPath, entry];
+  }
+  throw new Error(`${name} CLI 실행 파일을 PATH에서 찾을 수 없습니다`);
+}
+
+const message = (content) => ({ type: 'assistant', message: { content: [content] } });
+const report = (result, error = false) => ({ type: 'result', result, is_error: error, num_turns: 1 });
+const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+export function cliArgs(role, { resume, dashboard, managed }) {
+  if (resume && !uuid.test(resume)) throw new Error('잘못된 세션 ID');
+  if (role.provider === 'codex') {
+    const allowed = role.tools?.split(/\s*,\s*/);
+    const args = ['exec', '--json', '--skip-git-repo-check', '--ignore-user-config', '--disable', 'apps',
+      '--disable', 'multi_agent', '-c', 'approval_policy="never"', '--sandbox',
+      !allowed || allowed.some((name) => ['Write', 'Edit', 'Bash'].includes(name)) ? 'workspace-write' : 'read-only'];
+    if (allowed && !allowed.includes('Bash')) args.push('--disable', 'shell_tool', '--disable', 'unified_exec');
+    if (role.model !== 'inherit') args.push('--model', checkCodexModel(role.model));
+    if (role.effort) args.push('-c', 'model_reasoning_effort=' + JSON.stringify(checkCodexEffort(role.effort)));
+    if (resume) args.push('resume', resume);
+    return [...args, '-'];
+  }
+  const args = ['-p', '--output-format', 'stream-json', '--verbose', '--strict-mcp-config', '--disable-slash-commands'];
+  if (dashboard) args.push('--permission-mode', 'bypassPermissions');
+  if (resume) args.push('--resume', resume);
+  if (role.id !== 'pm') args.push('--agent', role.id);
+  args.push(...pmArgs(role.id === 'pm' ? role : { effort: role.effort }), '--allowedTools',
+    'WebSearch,WebFetch,Bash(git add:*),Bash(git commit:*),Bash(git status:*),Bash(git log:*),Bash(git diff:*)',
+    '--disallowedTools', managed ? 'Agent,Task,SendMessage,mcp__plugin_telegram_telegram' : 'mcp__plugin_telegram_telegram');
+  return args;
+}
+
+export function codexEvents() {
+  let last = '';
+  return (e) => {
+    if (e.type === 'thread.started') return [{ type: 'system', subtype: 'init', session_id: e.thread_id, provider: 'codex' }];
+    if (e.type === 'turn.failed') return [report(e.error?.message || 'Codex 실행 실패', true)];
+    if (e.type === 'turn.completed') {
+      const result = last.trim() ? report(last) : report('Codex가 최종 보고를 반환하지 않았습니다', true);
+      if (e.usage) {
+        const cache = e.usage.cached_input_tokens || 0;
+        result.model_usage_since_last_result = { codex: { inputTokens: Math.max(0, (e.usage.input_tokens || 0) - cache), cacheReadInputTokens: cache, outputTokens: e.usage.output_tokens || 0 } };
+      }
+      return [result];
+    }
+    const item = e.item;
+    if (e.type !== 'item.completed' || !item) return [];
+    if (item.type === 'agent_message') {
+      last = item.text || '';
+      return [message({ type: 'text', text: last })];
+    }
+    const tool = (name, input) => message({ type: 'tool_use', id: item.id, name, input });
+    if (item.type === 'command_execution') return [tool('Bash', { command: item.command })];
+    if (item.type === 'file_change') return (item.changes || []).map((f) => tool('Edit', { file_path: f.path }));
+    if (item.type === 'web_search') return [tool('WebSearch', { query: item.query })];
+    return [];
+  };
+}
+
+async function runTurn(role, prompt, options, emit) {
+  const provider = role.provider || 'claude';
+  const [cmd, ...prefix] = executable(provider);
+  const child = spawn(cmd, [...prefix, ...cliArgs(role, options)], {
+    cwd: options.root, windowsHide: true, stdio: 'pipe',
+    env: { ...process.env, CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1' },
+  });
+  const exit = new Promise((ok) => {
+    child.on('error', (e) => ok(e.message));
+    child.on('close', (code, signal) => ok(code === 0 ? '' : String(signal || code)));
+  });
+  let diagnostic = '', session = options.resume, result;
+  child.stderr.setEncoding('utf8').on('data', (s) => { diagnostic = (diagnostic + s).slice(-1500); });
+  child.stdin.on('error', () => {}); // An early CLI exit is reported below.
+  const intro = provider === 'codex' && role.id !== 'pm'
+    ? `이 작업에서는 PM이 아니라 ${role.id} 담당이다. 역할 지시서와 위임 수준을 따른다.\n${role.body}\n\n` : '';
+  child.stdin.end(intro + prompt);
+  const translate = codexEvents();
+  for await (const line of createInterface({ input: child.stdout, crlfDelay: Infinity })) {
+    let raw;
+    try { raw = JSON.parse(line); } catch { continue; }
+    for (const event of provider === 'codex' ? translate(raw) : [raw]) {
+      if (!event.parent_tool_use_id && event.type === 'system' && event.subtype === 'init') session = event.session_id;
+      if (!event.parent_tool_use_id && isResult(event)) result = event;
+      else emit(event);
+    }
+  }
+  const failure = await exit;
+  if (!result || (failure && !result.is_error)) result = report(`${provider} (${role.id}) 실행 실패: ${diagnostic.trim() || failure || '최종 보고 없음'}`, true);
+  if (options.dashboard && (role.id !== 'pm' || provider === 'codex')) {
+    const models = Object.entries(result.model_usage_since_last_result || {});
+    const tokens = models.length ? { in: 0, cache: 0, write: 0, out: 0 } : null;
+    for (const [, u] of models) {
+      tokens.in += u.inputTokens || 0;
+      tokens.cache += u.cacheReadInputTokens || 0;
+      tokens.write += u.cacheCreationInputTokens || 0;
+      tokens.out += u.outputTokens || 0;
+    }
+    emit({ type: 'office_usage', key: randomUUID(), role: role.id, session, tokens,
+      model: provider === 'claude' ? models[0]?.[0] : undefined });
+  }
+  return { session, result };
+}
+
+function requests(text) {
+  try {
+    const obj = JSON.parse(String(text).trim().replace(/^```(?:json)?\s*|\s*```$/g, ''));
+    return Array.isArray(obj?.office_delegate) ? obj.office_delegate : null;
+  } catch { return null; }
+}
+
+// Worker events use the same parent tool IDs as Claude's native Agent events.
+// Only the PM's final turn becomes a dashboard result / confirmation TODO.
+export async function runOffice(team, id, prompt, options, emit, turn = runTurn) {
+  const role = team.get(id);
+  if (!role) throw new Error(`등록되지 않은 팀원: ${id}`);
+  const mixed = [...team.values()].some((r) => r.provider === 'codex');
+  const managed = id === 'pm' && mixed;
+  const members = [...team.values()].filter((r) => r.id !== 'pm');
+  const guide = managed ? '\n\n[오피스 팀 위임] ' + members.map((r) => `${r.id} (${r.provider || 'claude'}, ${r.role})`).join(', ') +
+    '\n이 실행에서는 팀원 호출을 오피스 서버가 담당한다. 맡길 일이 있으면 마지막 응답으로 {"office_delegate":[{"role":"역할 ID","task":"작업 지시"}]} JSON만 출력하고 멈춘다. 서버가 결과를 돌려주면 다음 위임 또는 최종 보고를 한다. Agent, SendMessage, 셸로 팀원을 직접 실행하지 않는다.' : '';
+  let resume = options.resume;
+  let input = prompt;
+  const workerSessions = new Map();
+  for (;;) {
+    const { session, result } = await turn(role, input + guide, { ...options, resume, managed }, (e) => {
+      if (managed && e.message?.content?.some((c) => c.type === 'text' && requests(c.text))) return;
+      emit(e);
+    });
+    const batch = managed && !result.is_error && requests(result.result);
+    if (!batch) { emit(result); return result; }
+    if (!session || !batch.length || batch.some((r) => !r || r.role === 'pm' || !team.has(r.role) || typeof r.task !== 'string' || !r.task.trim())) throw new Error('PM이 보낸 팀원 배정을 확인하세요');
+    if (new Set(batch.map((r) => r.role)).size !== batch.length) throw new Error('한 배정에서 같은 팀원에게는 작업을 하나로 묶어 주세요');
+    const answers = await Promise.all(batch.map(async ({ role: member, task }) => {
+      const call = randomUUID(), worker = team.get(member);
+      emit(message({ type: 'tool_use', name: 'Agent', id: call, input: { subagent_type: member, description: task, prompt: task } }));
+      let answer;
+      try {
+        const run = await turn(worker, task, { ...options, managed: true, resume: workerSessions.get(member) }, (e) => {
+          if (e.type === 'assistant') emit({ ...e, parent_tool_use_id: call });
+          if (e.type === 'office_usage') emit({ ...e, delegated: true });
+        });
+        workerSessions.set(member, run.session);
+        answer = run.result;
+      } catch (e) { answer = report(e.message, true); }
+      emit({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: call, content: answer.result, is_error: answer.is_error }] } });
+      return { role: member, error: !!answer.is_error, report: answer.result };
+    }));
+    resume = session;
+    input = '[팀원 실행 결과]\n' + JSON.stringify(answers);
+  }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const [id = 'pm', ...args] = process.argv.slice(2);
+  const dashboard = args[0] === '--office-json' && process.env.OFFICE_RUN === '1';
+  const output = (e) => { if (dashboard) process.stdout.write(JSON.stringify(e) + '\n'); };
+  try {
+    const root = process.cwd(), team = officeTeam(root);
+    if (id === '--list') {
+      for (const role of team.values()) console.log([role.id, role.provider || 'claude', role.model, role.effort].filter(Boolean).join('\t'));
+      process.exit(0);
+    }
+    let prompt = dashboard ? '' : args.join(' ');
+    if (!prompt) { process.stdin.setEncoding('utf8'); for await (const s of process.stdin) prompt += s; }
+    if (!prompt.trim()) throw new Error('작업 지시를 인자 또는 표준 입력으로 전달하세요');
+    const result = await runOffice(team, id, prompt, { root, dashboard, resume: dashboard ? args[1] : undefined }, output);
+    if (!dashboard) console.log(result.result);
+    if (result.is_error) process.exitCode = 1;
+  } catch (err) {
+    if (dashboard) output(report(err.message, true)); else console.error(err.message);
+    process.exitCode = 1;
+  }
+}

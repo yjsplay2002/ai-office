@@ -91,6 +91,7 @@ export function threadInfo(lines, thread) {
   const ids = new Set([thread]);
   let prompt = '', session = null, agent = null, ctx = 0, since = 0, last = '';
   const runAgent = {};
+  let provider;
   for (const l of lines) {
     let o; try { o = JSON.parse(l); } catch { continue; }
     if (o.type === '_office' && o.state === 'running' && o.prompt) runAgent[o._run] = o.agent || null;
@@ -99,6 +100,7 @@ export function threadInfo(lines, thread) {
     if (!ids.has(o._run) || o.parent_tool_use_id) continue;
     if (o.type === 'system' && o.subtype === 'init') {
       if (o.session_id !== session) { since = o._t || 0; ctx = 0; }
+      provider = o.provider;
       session = o.session_id; agent = runAgent[o._run] || null;
     }
     const u = o.type === 'assistant' && o.message?.usage;
@@ -106,7 +108,7 @@ export function threadInfo(lines, thread) {
     if (o.type === 'result' && o.result) last = String(o.result);
   }
   // The session id goes on the command line (shell on Windows), so only a plain UUID passes.
-  return { ids: [...ids], prompt, agent, ctx, since, last, session: /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(session || '') ? session : null };
+  return { ids: [...ids], ...(provider ? { provider } : {}), prompt, agent, ctx, since, last, session: /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(session || '') ? session : null };
 }
 
 // 스레드 세션을 계속 --resume하면 댓글마다 큰 문맥을 통째로 다시 읽는다(biz-ops 2026-11-18 점검: 60턴 넘는 PM 세션 4개가 PM 토큰의 41%).

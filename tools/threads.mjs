@@ -36,6 +36,9 @@ export function threadStore(file) {
         state.pending = state.pending.filter((c) => !sent.has(c.id));
       }
     } else if (!r) return;
+    else if (e.type === 'office_usage') {
+      (r.roleUsage ??= {})[e.key] = { role: e.role, session: e.session, model: e.model, tokens: e.tokens, t: e._t, delegated: e.delegated };
+    }
     else if (e.type === 'system' && e.subtype === 'init') r.session = e.session_id;
     else if (e.type === 'user' && e.tool_use_result?.agentType === 'dev' && e.tool_use_result.agentId) {
       const worker = e.tool_use_result;

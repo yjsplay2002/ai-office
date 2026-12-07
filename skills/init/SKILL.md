@@ -37,7 +37,9 @@ description: >
 | `bm` | 수익모델 설계 | sonnet / high |
 | `design` | UI·레이아웃·비주얼 | opus / high |
 
-모델 추천 기준: 무거운 코딩·설계 → `opus` / `high`, 조사·브라우저 조작·글쓰기 → `sonnet` / `medium`, 가벼운 정리·분류·응대 → `haiku` / `low`. 모델은 별칭(`opus`·`sonnet`·`haiku`)만 쓴다. 모델 ID를 적지 않는다.
+PM과 AI 팀원마다 `provider`를 `claude`(기본) 또는 `codex`로 지정할 수 있다. 팀 제안 표에 실행 도구도 표시한다. Codex는 `model`을 생략하면 CLI 기본 모델을 사용하고 직접 지정하면 설치한 Codex가 지원하는 모델 ID를 쓴다. Codex의 `effort`는 기본 또는 `low`, `medium`, `high`, `xhigh`다.
+
+Claude 모델 추천 기준: 무거운 코딩·설계 → `opus` / `high`, 조사·브라우저 조작·글쓰기 → `sonnet` / `medium`, 가벼운 정리·분류·응대 → `haiku` / `low`. 모델은 별칭(`opus`·`sonnet`·`haiku`)만 쓴다. 모델 ID를 적지 않는다.
 
 ## 3. 위임 수준
 역할마다 하나를 정한다. 업무 성격으로 먼저 추천한다: 내부 작업(조사·기획·초안)은 전적 위임, 밖으로 나가는 일(배포·게시·제출·발송)이 있는 역할은 일부 위임, 법무·세무·계약처럼 사람이 책임지는 일은 사람만.
@@ -62,7 +64,7 @@ description: >
 한 번에 묻는다(Claude Code는 질문 3개짜리 `AskUserQuestion` 한 번).
 - 텔레그램 알림: `안 씀`(기본) / `씀` — 쓰면 새 TODO·최종 보고가 오피스 전용 봇으로 간다. 토큰은 나중에 대표가 `.office-telegram.env`에 직접 넣는다(이 대화에 토큰을 붙여 넣지 말라고 안내한다).
 - 슬랙 연동: `안 씀`(기본) / `씀` — 쓰면 대시보드 서버가 워크스페이스에 오피스 전용 채널을 만들고, 대시보드 스레드 하나를 그 채널의 슬랙 스레드 하나로 그대로 옮긴다(지시 = 스레드 첫 글, 팀원 진행·최종 보고·TODO 카드 = 답글, 대표 멘션 알림). 채널에 새 글을 쓰면 새 지시, 스레드에 답글을 달면 댓글, TODO 카드 버튼으로 답한다. 대시보드 서버가 켜져 있어야 하므로 고르면 대시보드도 켠다. 토큰은 대표가 `.office-slack.env`에 직접 넣는다(이 대화에 붙여 넣지 말라고 안내한다).
-- 대시보드: `씀`(기본) / `안 씀` — `node tools/office.mjs`로 여는 3D 오피스. Claude Code(`claude -p`) 전용이다.
+- 대시보드: `씀`(기본) / `안 씀` — `node tools/office.mjs`로 여는 3D 오피스. PM과 팀원별로 지정한 CLI를 사용한다.
 
 ## 5. 파일 만들기
 1. 답을 `.claude/ai-office-answers.json`에 쓴다:
@@ -70,9 +72,10 @@ description: >
    {
      "business": "한 줄 설명",
      "areas": ["조사", "개발"],
+     "pm": { "provider": "claude" },
      "roles": [
        { "name": "research", "level": "full", "model": "sonnet", "effort": "medium" },
-       { "name": "dev", "level": "partial", "model": "opus", "effort": "high" },
+       { "name": "dev", "level": "partial", "provider": "codex", "effort": "high" },
        { "name": "cs", "level": "partial", "model": "haiku", "effort": "low",
          "description": "고객 응대 「창구」. 문의 메일에 답장 초안을 쓰고 보낸다. \"문의\", \"CS\" 요청에 사용.",
          "body": "- 답장은 board/cs/에 초안으로 먼저 쓴다." },
@@ -96,7 +99,7 @@ description: >
 짧게 알려 준다:
 - 만든 파일 목록(스크립트 출력 그대로).
 - 시작하는 법: Claude Code를 이 폴더에서 새로 열고 목표를 말하면 PM이 팀원에게 나눈다. 대표 할 일은 `board/todos.md`에 쌓인다.
-- 대시보드를 골랐으면: `node tools/office.mjs` → http://127.0.0.1:4747 (지시하면 `claude -p`가 돌아 구독 사용량을 쓴다). 써 보기만 하려면 `node tools/office.mjs --replay tools/fixtures/demo-run.jsonl`.
+- 대시보드를 골랐으면: `node tools/office.mjs` → http://127.0.0.1:4747 (지시하면 지정한 CLI의 계정으로 실행한다). 써 보기만 하려면 `node tools/office.mjs --replay tools/fixtures/demo-run.jsonl`.
 - 텔레그램을 골랐으면: 프로젝트 폴더에 `.office-telegram.env`를 만들고 `TELEGRAM_BOT_TOKEN=...`, `TELEGRAM_CHAT_ID=...` 두 줄을 넣는다(`.gitignore`에 이미 들어 있다).
 - 슬랙을 골랐으면 아래 순서를 그대로 안내한다(토큰은 대화에 붙여 넣지 말고 파일에만):
   1. https://api.slack.com/apps → **Create New App → From a manifest** → 워크스페이스를 고르고, 이 프로젝트의 `tools/slack-manifest.json` 내용을 붙여 넣어 만든다.
@@ -113,5 +116,5 @@ description: >
   6. 대시보드 서버를 켜거나 `서버 재시작`을 누르면 비공개 채널 `#ai-office-<폴더 이름>`이 생기고 대표가 초대된다.
   7. (선택) 팀원마다 봇 만들기: 프로젝트 폴더에서 `node tools/slack.mjs apps`를 실행하면 `.claude/slack-apps/<팀원>.json` 매니페스트가 팀원마다 생긴다. 팀원 하나마다 1번처럼 그 매니페스트로 앱을 만들고 설치한 뒤 *Bot User OAuth Token*을 `.office-slack.env`에 `SLACK_BOT_TOKEN_<팀원 이름 대문자>=xoxb-...`(예: `SLACK_BOT_TOKEN_MARKETING`)로 넣고 서버를 다시 켠다. 팀원 앱에는 App-Level Token이 필요 없다(받기는 PM 앱 하나가 한다). 봇 프로필 사진은 각 앱의 **Basic Information → Display Information**에서 직접 올린다.
      - 슬랙 무료 플랜은 워크스페이스에 앱을 **10개**까지 설치할 수 있다(PM 앱 + 팀원 9명). 더 필요하면 슬랙 유료 플랜으로 올리고 앱을 더 만든다. 봇이 없는 팀원은 예전처럼 PM 봇이 대신 알린다.
-- Codex: `AGENTS.md`와 `board/`는 그대로 쓰고, 대시보드는 v1에서 Claude Code 전용이다.
+- 혼합 팀은 사용할 CLI에 각각 로그인한다. 직원 관리에서 PM과 팀원의 실행 도구를 바꿀 수 있다. 터미널에서는 `node tools/team.mjs pm "작업 지시"`로 같은 팀을 실행한다.
 - 아직 커밋하지 않았다. 원하면 `git add`할 파일을 골라 커밋하자고 제안한다(푸시는 하지 않는다).

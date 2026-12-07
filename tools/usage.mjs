@@ -67,20 +67,27 @@ function files(dir, ids) {
 }
 
 // -> [{ agent, model, today, week, total }] each {in, cache, out}, biggest total first. model = newest actual model id ('' if none yet).
-export function usage(root, now = new Date()) {
+export function usage(root, now = new Date(), records = []) {
   const today = now.toLocaleDateString('sv');
   const weekAgo = new Date(now - 6 * 864e5).toLocaleDateString('sv');
   const per = {};
   const add = (s, d) => { s.in += d.in; s.write += d.write; s.cache += d.cache; s.out += d.out; };
-  for (const { file, agent } of files(projectDir(root), officeSessions(root))) {
+  function include(agent, days, last) {
     const a = (per[agent] ||= { agent, today: { in: 0, write: 0, cache: 0, out: 0 }, week: { in: 0, write: 0, cache: 0, out: 0 }, total: { in: 0, write: 0, cache: 0, out: 0 } });
-    const { days, last } = parsedOf(file);
     if (last && last.t >= (a.t || '')) { a.model = last.model; a.t = last.t; }
     for (const [d, s] of Object.entries(days)) {
       add(a.total, s);
       if (d >= weekAgo) add(a.week, s);
       if (d === today) add(a.today, s);
     }
+  }
+  for (const { file, agent } of files(projectDir(root), officeSessions(root))) {
+    const { days, last } = parsedOf(file);
+    include(agent, days, last);
+  }
+  for (const r of records) for (const u of Object.values(r.roleUsage || {})) {
+    const date = new Date(u.t);
+    if (u.tokens) include(u.role, { [date.toLocaleDateString('sv')]: u.tokens }, { model: u.model || '', t: date.toISOString() });
   }
   const sum = (s) => s.in + s.write + s.cache + s.out;
   return Object.values(per).map(({ t, ...r }) => ({ model: '', ...r })).sort((x, y) => sum(y.total) - sum(x.total));
@@ -92,11 +99,19 @@ export function threadUsage(root, records, now = Date.now(), live = records.some
   const tokens = { in: 0, write: 0, cache: 0, out: 0 };
   const add = (s) => { for (const k of Object.keys(tokens)) tokens[k] += s[k]; };
   const sessions = new Map();
+  let dev = 0, partial = false;
+  const devSessions = new Set();
   for (const r of records) {
+    const entries = Object.values(r.roleUsage || {});
+    for (const u of entries) {
+      if (u.tokens) add(u.tokens); else partial = true;
+      if (u.role === 'dev' && u.session) devSessions.add(u.session);
+    }
+    if (entries.some((u) => !u.delegated)) continue;
     if (!sessions.has(r.session)) sessions.set(r.session, []);
     sessions.get(r.session).push(r);
   }
-  let dev = 0, partial = false;
+  dev += devSessions.size;
   for (const [session, runs] of sessions) {
     const transcripts = session ? files(projectDir(root), new Set([session])) : [];
     const hasMain = transcripts.some((r) => r.agent === 'pm');
