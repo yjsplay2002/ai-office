@@ -37,6 +37,8 @@ description: >
 | `bm` | 수익모델 설계 | sonnet / high |
 | `design` | UI·레이아웃·비주얼 | opus / high |
 
+팀은 작게 제안한다. 기본은 업무에 맞는 것만 `dev`·`console`·`research` 중에서 고르고, 조사·기획·수익모델·홍보는 `research` 하나가 겸한다. 나머지 역할은 모델이나 도구가 달라야 할 때(예: 비싼 모델로 기획만 따로) 또는 대표가 원할 때만 추가한다. 역할은 업무 칸이 아니라 모델·도구 묶음이다(biz-ops 한 달 기록: 위임의 79%가 dev·console, sound·bm·security는 거의 안 불림).
+
 PM과 AI 팀원마다 `provider`를 `claude`(기본) 또는 `codex`로 지정할 수 있다. 팀 제안 표에 실행 도구도 표시한다. Codex는 `model`을 생략하면 CLI 기본 모델을 사용하고 직접 지정하면 설치한 Codex가 지원하는 모델 ID를 쓴다. Codex의 `effort`는 기본 또는 `low`, `medium`, `high`, `xhigh`다.
 
 Claude 모델 추천 기준: 무거운 코딩·설계 → `opus` / `high`, 조사·브라우저 조작·글쓰기 → `sonnet` / `medium`, 가벼운 정리·분류·응대 → `haiku` / `low`. 모델은 별칭(`opus`·`sonnet`·`haiku`)만 쓴다. 모델 ID를 적지 않는다.

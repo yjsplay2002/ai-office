@@ -58,7 +58,7 @@ const runs = new Map();   // run id -> { pid, poll } (or replay { timer }). Seve
 const runDir = path.join(root, '.office-runs');
 mkdirSync(runDir, { recursive: true });
 // 대시보드 기록: 방송한 줄은 모두 history.jsonl에도 남겨 서버를 다시 켜도 대화 내역·보고함·히스토리 카드가 돌아온다.
-// 부팅 때 7일·5000줄로 줄이고, 다시 붙는 실행(파일이 남은 실행)의 옛 줄은 지운다 — 그 실행이 처음부터 다시 보내므로 중복이 안 생긴다.
+// 부팅 때 7일·5000줄로 줄이고(뺀 줄은 history-archive.jsonl에 옮겨 둔다), 다시 붙는 실행(파일이 남은 실행)의 옛 줄은 지운다 — 그 실행이 처음부터 다시 보내므로 중복이 안 생긴다.
 const histFile = path.join(runDir, 'history.jsonl');
 const reattach = readdirSync(runDir).filter((f) => /^\d+\.json$/.test(f))
   .map((f) => { try { return JSON.parse(readFileSync(path.join(runDir, f), 'utf8')); } catch { return null; } }).filter(Boolean);
@@ -73,7 +73,10 @@ for (const line of history) threads.record(JSON.parse(line), false);
 threads.save();
 let keep = new Set();
 try { keep = keepRuns(history, todos()); } catch {}
+const full = history;
 history = loadLog(history.join('\n'), { keep });
+{ const kept = new Set(history), old = full.filter((l) => !kept.has(l));   // 화면에서만 빼고 지우지 않는다: 7일 지난 줄은 history-archive.jsonl로
+  if (old.length) appendFileSync(path.join(runDir, 'history-archive.jsonl'), old.join('\n') + '\n'); }
 writeFileSync(histFile, history.length ? history.join('\n') + '\n' : '');
 let nextRun = Math.max(lastRun(history), ...Object.keys(threads.state.runs).map(Number), ...reattach.map((m) => m.id)) + 1;   // 옛 기록의 실행 번호와 겹치지 않게
 const clients = new Set();

@@ -613,12 +613,14 @@ const FOL=await(async()=>{try{const gl=new GLTFLoader(),r=await Promise.all(['bu
 function foliage(f,cap,cast,par=scene){const m=new THREE.InstancedMesh(f.geo,f.mat,cap),o=new THREE.Object3D(),col=new THREE.Color();m.count=0;m.castShadow=cast;m.receiveShadow=true;m.frustumCulled=false;par.add(m);
   m.put=(x,y,z,s)=>{if(m.count>=cap)return;o.position.set(x,y,z);o.scale.setScalar(s);o.rotation.set(0,rnd(6.28),0);o.updateMatrix();m.setMatrixAt(m.count,o.matrix);m.setColorAt(m.count++,col.setScalar(rnd(.86,1.08)))};return m}
 const bushI=FOL&&foliage(FOL[0],300,false),saplingI=FOL&&foliage(FOL[1],40,true);
-// 섬 밑 바위·구름: Meshy 모델(tools/chars/isle.glb·cloud.glb). 폭 1, 바위는 위 가장자리 y=0(봉긋한 윗면·풀은 잔디 밑에 눌러 평평하게), 구름은 가운데가 원점. 못 읽으면 예전 상자·공으로
-const [ISLE,CLOUDG]=await Promise.all(['isle','cloud'].map((n,i)=>new GLTFLoader().loadAsync(`/chars/${n}.glb`).then((g)=>{let me;g.scene.traverse((o)=>{if(o.isMesh)me??=o});g.scene.updateMatrixWorld(true);
+// 섬 밑 바위·구름: Meshy 모델(tools/chars/isle.glb·cloud*.glb). 폭 1, 바위는 위 가장자리 y=0(봉긋한 윗면·풀은 잔디 밑에 눌러 평평하게), 구름은 가운데가 원점. 못 읽으면 예전 상자·공으로
+const CLOUDN=['cloud','cloud-a','cloud-b','cloud-c','cloud-d','cloud-e'];   // 모양이 다른 구름 여럿: 하나를 돌려 쓰면 같은 윤곽이 되풀이돼 보였다
+const [ISLE,...CLOUDS]=await Promise.all(['isle',...CLOUDN].map((n,i)=>new GLTFLoader().loadAsync(`/chars/${n}.glb`).then((g)=>{let me;g.scene.traverse((o)=>{if(o.isMesh)me??=o});g.scene.updateMatrixWorld(true);
   let geo=me.geometry.clone().applyMatrix4(me.matrixWorld);geo.computeBoundingBox();const b=geo.boundingBox,c=b.getCenter(new THREE.Vector3()),sz=b.getSize(new THREE.Vector3()),k=1/Math.max(sz.x,sz.z),top=b.min.y+.78*sz.y;
   if(i){for(const a of Object.keys(geo.attributes))if(a!=='position')geo.deleteAttribute(a);geo=mergeVertices(geo);geo.translate(-c.x,-c.y,-c.z)}
   else{const P=geo.attributes.position;for(let j=0;j<P.count;j++)P.setY(j,Math.min(P.getY(j),top));geo.translate(-c.x,-top,-c.z);me.material.roughness=1;me.material.metalness=0}
   geo.scale(k,k,k);geo.computeVertexNormals();return{geo,mat:me.material,h:(i?sz.y:top-b.min.y)*k}},(e)=>{console.warn(`${n}.glb`,e);return null})));
+const CLOUDG=CLOUDS.filter(Boolean);
 function bush(m,x,y,z,s,n=7){if(bushI)return bushI.put(x,y-.7*s,z,s*2.2);m.put(x,y,z,s,GR[2],.8,.88);for(let k=0;k<n;k++){const a=rnd(6.28),e=rnd(.1,1.3),d=s*.75;m.put(x+Math.cos(a)*Math.cos(e)*d,y+Math.sin(e)*d*.8,z+Math.sin(a)*Math.cos(e)*d,s*rnd(.38,.55),GR[Math.floor(rnd(5))],.9,.82+e*.2)}}
 
 const SUN=new THREE.Vector3(-12,17,8),AIM=new THREE.Vector3(1,0,1),sun=new THREE.DirectionalLight('#ffd9a6',3.3);
@@ -710,9 +712,12 @@ const fallTex=(()=>{const c=Object.assign(document.createElement('canvas'),{widt
   for(let k=0;k<12;k++)puffs.put(SX+x*(IR+.4)+rnd(-1.3,1.3),-13.4+rnd(.8),z*(IR+.4)+rnd(-1.3,1.3),rnd(.5,1),'#ffffff',.8,1.1)}
 // 구름과 작은 섬들: 한 덩어리로 합쳐 아주 조금 흔들린다(돌지 않아 구도가 그대로다)
 const sky=new THREE.Group(),skyG=new THREE.Group();scene.add(sky);
-const CLOUD=[SOFT('#fffaf8',{emissive:'#ffe6e0',emissiveIntensity:.35}),SOFT('#ffe8e8',{emissive:'#ffc4cc',emissiveIntensity:.35})];
-function cloud(x,y,z,s){const g=at(x,y,z,rnd(-.5,.5));if(CLOUDG){const w=rnd(5.2,6.4)*s;P(g,CLOUDG.geo,CLOUD[rnd()<.35?1:0],0,.2*s,0,0,rnd(6.28),0,[w,w*.72,w*rnd(.7,.9)]);return skyG.add(g)}for(let k=0;k<7;k++){const px=rnd(-2.3,2.3)*s,f=1-Math.abs(px)/(3.2*s);P(g,new THREE.SphereGeometry(rnd(.8,1.3)*s*(.6+f*.5),10,7),k%3?CLOUD[0]:CLOUD[1],px,rnd(-.1,.7)*s*f,rnd(-.9,.9)*s,0,0,0,[1,.74,1])}skyG.add(g)}
-for(let i=0;i<16;i++){const th=rnd(2.6,6.8),rr=rnd(13,26);cloud(Math.cos(th)*rr,rnd(-20,-13),Math.sin(th)*rr,rnd(1.6,2.6))}   // 섬 아래
+// 구름만 안개를 더 가까이(30부터) 받아 먼 구름이 하늘빛으로 옅어진다. 안개 색은 시간·날씨를 따르니 그대로 쓴다. 그림자 쪽이 어둡지 않게 자체 빛도 조금 세게
+const CLOUD_E=.5,CLOUD=[SOFT('#fffaf8',{emissive:'#ffe6e0',emissiveIntensity:CLOUD_E}),SOFT('#ffe8e8',{emissive:'#ffc4cc',emissiveIntensity:CLOUD_E})].map((m)=>(m.onBeforeCompile=(s)=>{s.fragmentShader=s.fragmentShader.replace('#include <fog_fragment>','#ifdef USE_FOG\ngl_FragColor.rgb=mix(gl_FragColor.rgb,fogColor,smoothstep(min(fogNear,30.),fogFar*.75,vFogDepth));\n#endif')},m));
+// 큰 덩이 하나 + 다른 모양 작은 덩이 0~2개를 옆·아래에 붙여 윤곽을 매번 다르게
+function cloud(x,y,z,s){const g=at(x,y,z,rnd(-.5,.5));if(CLOUDG.length){const n=rnd()<.4?1:rnd()<.6?2:3;for(let k=0;k<n;k++){const w=rnd(5.2,6.4)*s*(k?rnd(.4,.65):1),sd=k%2?1:-1;
+    P(g,CLOUDG[Math.floor(rnd(CLOUDG.length))].geo,CLOUD[rnd()<.35?1:0],k?sd*rnd(.35,.55)*5.8*s:0,k?-rnd(.05,.2)*w:.2*s,k?rnd(-.25,.25)*w:0,0,rnd(6.28),0,[w,w*rnd(.6,.8),w*rnd(.7,.9)])}return skyG.add(g)}for(let k=0;k<7;k++){const px=rnd(-2.3,2.3)*s,f=1-Math.abs(px)/(3.2*s);P(g,new THREE.SphereGeometry(rnd(.8,1.3)*s*(.6+f*.5),10,7),k%3?CLOUD[0]:CLOUD[1],px,rnd(-.1,.7)*s*f,rnd(-.9,.9)*s,0,0,0,[1,.74,1])}skyG.add(g)}
+for(let i=0;i<10;i++){const th=rnd(2.6,6.8),rr=rnd(16,28);cloud(Math.cos(th)*rr,rnd(-24,-17),Math.sin(th)*rr,rnd(1.6,2.6))}   // 섬 아래: 바위에 붙지 않게 멀리·낮게 깔린 구름바다
 for(let i=0;i<13;i++){const th=rnd(3.25,6.15),rr=rnd(26,52);cloud(Math.cos(th)*rr,rnd(-12,7),Math.sin(th)*rr,rnd(2,3.4))}   // 뒤쪽 하늘
 for(let i=0;i<5;i++){const sd=i%2?1:-1;cloud(sd*rnd(18,27),rnd(-12,-4),rnd(-12,1),rnd(1.6,2.6))}   // 섬 양옆
 const bushS=FOL&&foliage(FOL[0],80,false,sky),saplingS=FOL&&foliage(FOL[1],30,false,sky);
@@ -1579,7 +1584,7 @@ function applySky() {
   sun.color.copy(col(5)); sun.intensity = num(6) * (1 - .65 * w.c);
   hemi.color.copy(col(7)); hemi.groundColor.copy(col(8)); hemi.intensity = num(9) * (1 - .3 * w.c);
   renderer.toneMappingExposure = num(10) * (1 - .12 * w.c); lampM.emissiveIntensity = num(11) + w.c;   // 흐리면 낮에도 등을 조금 더 밝힌다
-  CLOUD.forEach((m, k) => { m.color.set(CLOUD0[k]).lerp(new THREE.Color('#9aa1ab'), w.c * .6); m.emissiveIntensity = .35 * Math.min(1, num(6) / 3.3) * (1 - w.c * .7); });   // 밤·흐린 날엔 구름이 분홍빛으로 빛나지 않게
+  CLOUD.forEach((m, k) => { m.color.set(CLOUD0[k]).lerp(new THREE.Color('#9aa1ab'), w.c * .6); m.emissiveIntensity = CLOUD_E * Math.min(1, num(6) / 3.3) * (1 - w.c * .7); });   // 밤·흐린 날엔 구름이 분홍빛으로 빛나지 않게
   drops.visible = !!w.drop; Object.assign(drops.material, w.drop === 'snow' ? { size: .22, color: new THREE.Color('#ffffff') } : { size: .12, color: new THREE.Color('#7f9cc4') });
 }
 // 위치 권한은 묻지 않는다: 브라우저 시간대의 도시(Asia/Seoul → Seoul)를 Open-Meteo 지명 검색으로 좌표로 바꿔 그 도시 날씨를 쓴다. 실패하면 시간만 반영
