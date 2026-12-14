@@ -12,7 +12,11 @@ export const CHECK = ['종료', '추가 지시'];
 export const SUPERSEDED = '새 보고로 바뀜';   // 같은 스레드의 뒤 보고가 앞 '확인'을 대신함(답: "취소 (새 보고로 바뀜)")
 export const RESOLVED = '스레드에서 처리됨';   // 대표가 스레드 댓글로 답했거나 팀이 끝내서 PM이 보고에 "처리된 TODO: T12"로 적은 TODO
 // PM 최종 보고의 "처리된 TODO: T12, T13" 줄 -> [12, 13]
-export const resolvedIds = (report) => [...(String(report || '').match(/^[\s*_>#-]*처리된 TODO[\s*_]*:(.*)$/m)?.[1] || '').matchAll(/T(\d+)/g)].map((m) => Number(m[1]));
+export const TIDIED = '스레드에서 정리됨';   // 같은 스레드에서 일을 이어 간 보고가 "남은 TODO"에 안 적은 앞 TODO(대표가 답 없이 넘어감)
+const lineOf = (report, label) => String(report || '').match(new RegExp(`^[\\s*_>#-]*${label}[\\s*_]*:(.*)$`, 'm'))?.[1];
+export const resolvedIds = (report) => [...(lineOf(report, '처리된 TODO') || '').matchAll(/T(\d+)/g)].map((m) => Number(m[1]));
+// "남은 TODO: T5, T7"(또는 "없음") 줄의 번호. 줄이 없으면 null(아무것도 닫지 않는다)
+export const keptIds = (report) => { const l = lineOf(report, '남은 TODO'); return l == null ? null : [...l.matchAll(/T(\d+)/g)].map((m) => Number(m[1])); };
 
 export function parseTodos(text) {
   return text.split(/^### /m).slice(1).map((part) => {
@@ -94,15 +98,19 @@ function closeBlock(text, id, nth, full, today) {
 // 그 TODO들에 '- 보고:' 줄로 붙인다. 없거나 오류로 끝났으면 '확인' TODO 하나. before = 실행을 시작할 때 있던 TODO 번호들.
 // 같은 스레드(same(t, todos))에 아직 열린 앞 '확인'은 이 보고(새 확인이든 새 TODO에 붙든)가 이어받으니 닫는다(답: 취소 (새 보고로 바뀜)). 다른 종류는 둔다.
 // resolved = 보고가 "처리된 TODO"로 적은 번호: 실행 전부터 있던 열린 TODO만 '스레드에서 처리됨'으로 닫는다. 다른 스레드 것도(대표가 일을 다른 스레드에서 이어 가 처리함, biz-ops T595~597).
-// -> { text, ids(보고가 실린 TODO), check(확인을 새로 만들었나), closed(닫은 앞 확인 번호), settled(처리됨으로 닫은 번호) }
-export function addRunReport(text, { summary, ref, error, before = [], same, today = '', resolved = [] }) {
+// kept = 보고의 "남은 TODO" 번호(keptIds): 있으면 같은 스레드의 실행 전부터 열린 TODO 중 거기 없는 것은 '스레드에서 정리됨'으로 닫는다.
+// 스레드·슬랙에서 일을 이어 가면 대표가 답하지 않은 앞 TODO가 쌓였다(biz-ops 12-11 열린 29건). 오류로 끝난 실행은 닫지 않는다.
+// -> { text, ids(보고가 실린 TODO), check(확인을 새로 만들었나), closed(닫은 앞 확인 번호), settled(처리됨으로 닫은 번호), tidied(정리됨으로 닫은 번호) }
+export function addRunReport(text, { summary, ref, error, before = [], same, today = '', resolved = [], kept = null }) {
   const all0 = parseTodos(String(text));
   const settled = [...new Set(resolved)].filter((id) => before.includes(id) && all0.some((t) => t.id === id && !t.done));
+  const tidied = kept && same && !error ? all0.filter((t) => !t.done && before.includes(t.id) && !kept.includes(t.id) && !settled.includes(t.id) && same(t, all0)).map((t) => t.id) : [];
   text = settled.reduce((x, id) => settleTodo(x, id, RESOLVED, today).text, String(text));
+  text = tidied.reduce((x, id) => dismissTodo(x, id, TIDIED, today).text, text);
   const r = addRunReport0(text, { summary, ref, error, before });
   const all = parseTodos(r.text);
   const old = same ? all.filter((t) => !t.done && t.type === '확인' && !r.ids.includes(t.id) && same(t, all)).map((t) => t.id) : [];
-  return { ...r, text: old.reduce((x, id) => dismissTodo(x, id, SUPERSEDED, today).text, r.text), closed: old, settled };
+  return { ...r, text: old.reduce((x, id) => dismissTodo(x, id, SUPERSEDED, today).text, r.text), closed: old, settled, tidied };
 }
 function addRunReport0(text, { summary, ref, error, before }) {
   const fresh = error ? [] : parseTodos(String(text)).filter((t) => !t.done && t.type !== '확인' && !before.includes(t.id));
@@ -137,7 +145,7 @@ export function byComment(open) {
   const close = open.filter((t) => t.type === '확인'), wait = open.filter((t) => t.type !== '확인');
   return { close: close.map((t) => t.id),
     note: (close.length ? '\n\n[이 댓글로 닫은 확인 TODO]\n' + close.map(row).join('\n') + '\n위 보고에 대표가 댓글로 이어 말한 것으로 보고 닫았다. 댓글대로 처리해.' : '') +
-      (wait.length ? '\n\n[대기 중 TODO]\n' + wait.map(row).join('\n') + '\n위 TODO는 아직 열려 있다. 이 댓글이 그 답이면 댓글대로 처리하고 최종 보고 마지막 줄 "처리된 TODO: T12"에 번호를 적어. 답이 아니면 그대로 둬(열려 있으니 다시 올리지 마).' : '') };
+      (wait.length ? '\n\n[대기 중 TODO]\n' + wait.map(row).join('\n') + '\n위 TODO는 아직 열려 있다. 이 댓글이 그 답이면 댓글대로 처리하고 최종 보고 마지막 줄 "처리된 TODO: T12"에 번호를 적어. 답이 아니고 아직 대표 답이 필요하면 "남은 TODO:" 줄에 번호를 적어(열려 있으니 다시 올리지 마).' : '') };
 }
 
 // 열린 '확인' 중 보고(근거: board/reports/YYYY-MM-DD-HHMMSS-runN.md, 로컬 시각)가 ms보다 오래된 것의 번호. TODO에는 시각이 없어 보고 파일 이름으로 잰다.

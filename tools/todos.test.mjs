@@ -1,6 +1,6 @@
 // node tools/todos.test.mjs
 import assert from 'node:assert/strict';
-import { parseTodos, answerTodo, dismissTodo, uploadPlan, addCheckTodo, addRunReport, followUp, resolvedIds, byComment, staleChecks } from './todos.mjs';
+import { parseTodos, answerTodo, dismissTodo, uploadPlan, addCheckTodo, addRunReport, followUp, resolvedIds, keptIds, byComment, staleChecks } from './todos.mjs';
 
 const src = `# 대표 TODO\r\n\r\n### T1 · 결정 · plan\r\n가격을 골라 주세요\r\n- 옵션: $14.99 / $19.99\r\n- 근거: board/plans/p.md\r\n- 상태: 대기\r\n\r\n### T2 · 입력 · research\r\n서비스 아이디어를 알려 주세요\r\n\r\n### T3 · 승인 · legal\r\n약관 초안 승인\r\n### 잘못된 머리글\r\n`;
 const t = parseTodos(src);
@@ -95,6 +95,18 @@ assert.equal(addRunReport(run0, { summary: 'x', ref: 'board/r.md', error: true, 
   assert.deepEqual(sr.settled, [1, 2]);   // 2 = 다른 스레드여도 닫음, 3 = 이 실행이 올린 것, 9 = 없음
   assert.equal(all.find((x) => x.id === 1).answer, '스레드에서 처리됨');
   assert.deepEqual([sr.ids, sr.check], [[3], false]);
+}
+// "남은 TODO:" 줄: 같은 스레드의 실행 전부터 열린 TODO 중 거기 없는 것만 '스레드에서 정리됨'으로 닫는다. 줄이 없거나 오류면 아무것도 안 닫는다
+{
+  assert.deepEqual([keptIds('끝\n남은 TODO: T2, T5'), keptIds('**남은 TODO**: 없음'), keptIds('T2 남음')], [[2, 5], [], null]);
+  const same = (t) => t.id !== 2, opts = { summary: 'x', ref: 'board/reports/x-run8.md', before: [1, 2], today: 'D', same };
+  const sr = addRunReport(run0, { ...opts, kept: [] });
+  assert.deepEqual(sr.tidied, [1]);   // 2 = 다른 스레드, 3 = 이 실행이 올린 것
+  assert.equal(parseTodos(sr.text).find((x) => x.id === 1).answer, '취소 (스레드에서 정리됨)');
+  assert.deepEqual(addRunReport(run0, { ...opts, kept: [1] }).tidied, []);
+  assert.deepEqual(addRunReport(run0, { ...opts, kept: [], resolved: [1] }).tidied, []);   // 처리됨이 먼저
+  assert.deepEqual(addRunReport(run0, opts).tidied, []);
+  assert.deepEqual(addRunReport(run0, { ...opts, kept: [], error: true }).tidied, []);
 }
 assert.equal(followUp(t[0], '$19.99'), '- T1 [결정 · plan] 가격을 골라 주세요 → $19.99');
 console.log('todos ok');

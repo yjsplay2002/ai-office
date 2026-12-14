@@ -7,7 +7,7 @@ import { readFileSync, writeFileSync, appendFileSync, readdirSync, statSync, exi
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { parseTodos, answerTodo, dismissTodo, settleTodo, uploadPlan, addRunReport, followUp, resolvedIds, byComment, staleChecks, SUPERSEDED, RESOLVED } from './todos.mjs';
+import { parseTodos, answerTodo, dismissTodo, settleTodo, uploadPlan, addRunReport, followUp, resolvedIds, keptIds, byComment, staleChecks, SUPERSEDED, RESOLVED, TIDIED } from './todos.mjs';
 import { threadStore } from './threads.mjs';
 import { usage, threadUsage } from './usage.mjs';
 import { mediaFile, byteRange } from './files.mjs';
@@ -427,7 +427,8 @@ function threadTodoNote(thread) {
   const row = (t, n) => `- T${t.id} [${t.type} · ${t.by}] ${t.desc.split('\n')[0].slice(0, n)}`;
   return (here.length ? '\n\n[이 스레드에서 대표 답을 기다리는 TODO]\n' + here.map((t) => row(t)).join('\n') : '') +
     (other.length ? '\n\n[다른 스레드의 열린 TODO]\n' + other.map((t) => row(t, 80)).join('\n') : '') + '\n' +
-    '이번 일로 위 TODO 중 처리됐거나 필요 없어진 것이 있으면(대표가 이미 답했거나 했다고 알림, 팀이 대신 끝냄, 뒤 일로 대체됨, 다른 스레드 것도) 최종 보고 마지막 줄에 "처리된 TODO: T12, T13"처럼 적어. 아직 대표 답이 필요한 TODO는 적지 마. todos.md의 그 TODO는 직접 고치지 마(대시보드가 닫는다).';
+    '이번 일로 위 TODO 중 처리됐거나 필요 없어진 것이 있으면(대표가 이미 답했거나 했다고 알림, 팀이 대신 끝냄, 뒤 일로 대체됨, 다른 스레드 것도) 최종 보고 끝에 "처리된 TODO: T12, T13"처럼 적어. 아직 대표 답이 필요한 TODO는 적지 마. todos.md의 그 TODO는 직접 고치지 마(대시보드가 닫는다).' +
+    (here.length ? '\n그리고 최종 보고 맨 마지막 줄에 "남은 TODO: T14"처럼 [이 스레드에서 대표 답을 기다리는 TODO] 중 아직 대표 답이 꼭 필요한 것만 적어(없으면 "남은 TODO: 없음"). 대표가 답하지 않고 다른 방향으로 일을 이어 가 의미가 없어진 것은 적지 마. 이 줄에 없는 이 스레드 TODO는 대시보드가 닫는다.' : '');
 }
 
 const todoIds = () => { try { return todos().map((t) => t.id); } catch { return []; } };
@@ -444,9 +445,10 @@ function reportTodo(run, prompt, obj, before = [], thread = run, done = []) {
     mkdirSync(path.join(board, 'reports'), { recursive: true });
     const ask = String(prompt || '').split('\n')[0].slice(0, 300);
     writeFileSync(path.join(root, rel), `# 최종 보고 · 대시보드 실행 ${run}\n\n- 시각: ${day} ${d.toTimeString().slice(0, 5)}\n- 결과: ${obj.is_error ? '오류' : '완료'}\n- 지시: ${ask}\n\n---\n\n${text}\n${done.map((w) => `\n---\n\n## 팀원 보고 · ${w.who}\n\n${w.text}\n`).join('')}`);
-    const r = addRunReport(existsSync(todosFile) ? readFileSync(todosFile, 'utf8') : '', { summary: text, ref: rel, error: !!obj.is_error, before, today: day, resolved: resolvedIds(text), same: (t, all) => todoThread(t, history, all) === thread });   // 다른 PM 세션도 쓰므로 바로 직전에 읽는다
+    const r = addRunReport(existsSync(todosFile) ? readFileSync(todosFile, 'utf8') : '', { summary: text, ref: rel, error: !!obj.is_error, before, today: day, resolved: resolvedIds(text), kept: keptIds(text), same: (t, all) => todoThread(t, history, all) === thread });   // 다른 PM 세션도 쓰므로 바로 직전에 읽는다
     if (r.closed.length) office({ log: `앞 보고 확인 T${r.closed.join(', T')} 닫음 (${SUPERSEDED})` });
     if (r.settled.length) office({ log: `T${r.settled.join(', T')} 닫음 (${RESOLVED})` });
+    if (r.tidied.length) office({ log: `T${r.tidied.join(', T')} 닫음 (${TIDIED})` });
     writeFileSync(todosFile, r.text);
     office({ log: r.check ? `보고 확인 TODO T${r.ids[0]} 추가` : `보고를 T${r.ids.join(', T')}에 붙임` });
     return r.ids;
