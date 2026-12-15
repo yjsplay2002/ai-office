@@ -2470,6 +2470,7 @@ function onEvent(e) {
     if ((e.ended || e.todos) && !e._history) refreshBoard();
     return;
   }
+  if (e.type === 'office_steer') { hist.steer(e._run, e.text, t); log(e.text, 'ceo', '대표 추가 지시'); if (openTh != null && !e._history) refreshThreadUsage(); }
   for (const ev of feedOf(e._run)(e)) { hist.feed(ev, t, e._run); handle(ev, !e._history, e._run); }
   tsched();
 }

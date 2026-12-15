@@ -136,10 +136,13 @@ function startRun(prompt, { thread, resume, title, from, shown, agent, comments,
   const base = path.join(runDir, String(id));
   const out = openSync(base + '.jsonl', 'a'), err = openSync(base + '.err', 'a');
   const argv = [path.join(here, 'team.mjs'), agent || 'pm', '--office-json'];
+  // PM 세션을 이어 갈 때는 팀원도 이 스레드에서 쓰던 세션을 이어 간다(실행 도구가 그대로인 팀원만). PM이 새 세션이면 팀원도 새로 시작한다.
+  const workerSessions = resume && !agent && mixed ? Object.fromEntries(Object.entries(threads.workers(thread))
+    .filter(([role, w]) => w && team.has(role) && (team.get(role).provider || 'claude') === w.provider).map(([role, w]) => [role, w.session])) : {};
   if (resume) argv.push(resume);
   const child = spawn(process.execPath, argv, {
     cwd: root, detached: true, windowsHide: true, stdio: ['pipe', out, err],
-    env: { ...process.env, OFFICE_RUN: '1' },
+    env: { ...process.env, OFFICE_RUN: '1', OFFICE_INBOX: base + '.in', OFFICE_WORKERS: JSON.stringify(workerSessions) },
   });
   closeSync(out); closeSync(err);
   child.on('error', () => {});   // a spawn failure shows up as an already-dead pid below
@@ -154,7 +157,7 @@ function startRun(prompt, { thread, resume, title, from, shown, agent, comments,
 }
 
 const ACT = { read: '읽음', search: '조사', run: '실행', write: '산출물' };   // office.html의 TACT와 같게
-const RUN_FILES = ['.json', '.jsonl', '.err', '.jsonl.t', '.err.t'];
+const RUN_FILES = ['.json', '.jsonl', '.err', '.jsonl.t', '.err.t', '.in'];   // .in = 진행 중인 실행에 전하는 댓글(team.mjs가 읽는다)
 const alive = (pid) => { if (!pid) return false; try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 
 // Follow a run's output files until its process is gone, then finish it and delete the files.
@@ -223,6 +226,7 @@ function attach({ id, pid, prompt, t: started, before = [], thread, title, from,
         try { obj = JSON.parse(l); } catch { send({ type: '_office', log: l, _t: ts }); continue; }
         send({ ...obj, _t: ts });
         if (fresh) progress(obj, ts);
+        if (fresh && obj.type === 'office_steer') answerByComment(th, String(obj.text || ''));   // 실행 중에 전한 댓글도 이 스레드의 '확인'을 닫는다
         // 직원별 토큰은 이 오피스가 띄운 세션만 센다(같은 폴더의 다른 Claude 작업과 섞이지 않게). tools/usage.mjs가 읽는다.
         if (fresh && !agent && obj.type === 'system' && obj.subtype === 'init' && obj.provider !== 'codex' && obj.session_id) appendFileSync(path.join(runDir, 'sessions.txt'), obj.session_id + '\n');
         if (fresh && isResult(obj)) {   // 텔레그램도 한 번만: 최종 보고를 그 보고가 실린 TODO(버튼 포함)와 한 메시지로
@@ -235,7 +239,7 @@ function attach({ id, pid, prompt, t: started, before = [], thread, title, from,
       }
     }
   };
-  runs.set(id, { pid });
+  runs.set(id, { pid, agent });
   send({ type: '_office', state: 'running', runs: runs.size, prompt, thread, title, from, agent, comments, _t: started });
   const poll = setInterval(() => {
     const live = alive(pid);   // checked before reading, so everything written before exit is read
@@ -289,7 +293,10 @@ function comment(thread, text, member, files = [], fromSlack = false) {
   const current = latest?.agent === 'pm' ? undefined : latest?.agent;
   const agent = member === '' ? undefined : member || current || undefined;
   if (!urgent && (active || threads.pending(thread).length)) {
-    threads.enqueue(thread, agent, text.trim(), fromSlack);
+    const item = threads.enqueue(thread, agent, text.trim(), fromSlack);
+    // 같은 담당이 지금 돌고 있으면 그 실행에 바로 전한다. 받으면 office_steer로 대기에서 빠지고, 못 받으면(Codex, 팀원 작업 중, 막 끝남) 끝난 뒤 평소처럼 이어 간다.
+    const live = th.ids.find((id) => runs.get(id)?.pid && !runs.get(id).light && runs.get(id).agent === agent);
+    if (live != null && threads.pending(thread).every((c) => c.agent === agent)) appendFileSync(path.join(runDir, live + '.in'), JSON.stringify({ id: item.id, text: item.text }) + '\n');
     office({ log: '스레드 ' + thread + ' 댓글 대기', pendingThread: thread });
     if (!active) drainComments(thread);
     return;

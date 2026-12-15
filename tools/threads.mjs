@@ -13,6 +13,7 @@ export function threadStore(file) {
     const item = { id: randomUUID(), thread, agent, text, slack, urgent };
     if (urgent) state.pending.unshift(item); else state.pending.push(item);
     save();
+    return item;
   }
   function discard(thread) {
     state.pending = thread == null ? [] : state.pending.filter((e) => e.thread !== thread);
@@ -37,8 +38,9 @@ export function threadStore(file) {
       }
     } else if (!r) return;
     else if (e.type === 'office_usage') {
-      (r.roleUsage ??= {})[e.key] = { role: e.role, session: e.session, model: e.model, tokens: e.tokens, t: e._t, delegated: e.delegated };
+      (r.roleUsage ??= {})[e.key] = { role: e.role, session: e.session, model: e.model, tokens: e.tokens, t: e._t, delegated: e.delegated, provider: e.provider, ok: e.ok };
     }
+    else if (e.type === 'office_steer') state.pending = state.pending.filter((c) => c.id !== e.comment);   // 진행 중인 실행이 받은 댓글
     else if (e.type === 'system' && e.subtype === 'init') r.session = e.session_id;
     else if (e.type === 'user' && e.tool_use_result?.agentType === 'dev' && e.tool_use_result.agentId) {
       const worker = e.tool_use_result;
@@ -64,5 +66,12 @@ export function threadStore(file) {
   function lastDev(session) {
     return Object.values(state.runs).reverse().find((r) => r.session === session && Object.hasOwn(r, 'devAgent'))?.devAgent;
   }
-  return { state, pending, batch, enqueue, discard, record, save, lastDev };
+  // role -> { session, provider } of the last turn the server ran for each worker in this thread; null when that turn failed.
+  function workers(thread) {
+    const last = {};
+    for (const r of Object.values(state.runs)) if (r.thread === thread)
+      for (const u of Object.values(r.roleUsage || {}).sort((a, b) => a.t - b.t)) if (u.delegated) last[u.role] = u.ok && u.session && u.provider ? { session: u.session, provider: u.provider } : null;
+    return last;
+  }
+  return { state, pending, batch, enqueue, discard, record, save, lastDev, workers };
 }

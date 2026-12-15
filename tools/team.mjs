@@ -46,6 +46,23 @@ export function executable(name) {
 const message = (content) => ({ type: 'assistant', message: { content: [content] } });
 const report = (result, error = false) => ({ type: 'result', result, is_error: error, num_turns: 1 });
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const userLine = (text) => JSON.stringify({ type: 'user', message: { role: 'user', content: text } }) + '\n';
+const addUsage = (a = {}, b = {}) => {
+  const sum = structuredClone(a);
+  for (const [model, u] of Object.entries(b)) for (const [k, v] of Object.entries(u)) if (typeof v === 'number') (sum[model] ??= {})[k] = (sum[model][k] || 0) + v;
+  return sum;
+};
+// New complete lines of the run's inbox file (.office-runs/<id>.in), where the dashboard puts comments for a run in progress.
+export function inbox(file) {
+  let pos = 0;
+  return () => {
+    let data; try { data = readFileSync(file).subarray(pos); } catch { return []; }
+    const end = data.lastIndexOf(10);
+    if (end < 0) return [];
+    pos += end + 1;
+    return data.subarray(0, end).toString('utf8').split('\n').flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } });
+  };
+}
 
 export function cliArgs(role, { resume, dashboard, managed }) {
   if (resume && !uuid.test(resume)) throw new Error('잘못된 세션 ID');
@@ -60,7 +77,7 @@ export function cliArgs(role, { resume, dashboard, managed }) {
     if (resume) args.push('resume', resume);
     return [...args, '-'];
   }
-  const args = ['-p', '--output-format', 'stream-json', '--verbose', '--strict-mcp-config', '--disable-slash-commands'];
+  const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--strict-mcp-config', '--disable-slash-commands'];
   if (dashboard) args.push('--permission-mode', 'bypassPermissions');
   if (resume) args.push('--resume', resume);
   if (role.id !== 'pm') args.push('--agent', role.id);
@@ -108,22 +125,38 @@ async function runTurn(role, prompt, options, emit) {
     child.on('error', (e) => ok(e.message));
     child.on('close', (code, signal) => ok(code === 0 ? '' : String(signal || code)));
   });
-  let diagnostic = '', session = options.resume, result;
+  let diagnostic = '', session = options.resume, result, started = false;
   child.stderr.setEncoding('utf8').on('data', (s) => { diagnostic = (diagnostic + s).slice(-1500); });
   child.stdin.on('error', () => {}); // An early CLI exit is reported below.
   const intro = provider === 'codex' && role.id !== 'pm'
     ? `이 작업에서는 PM이 아니라 ${role.id} 담당이다. 역할 지시서와 위임 수준을 따른다.\n${role.body}\n\n` : '';
-  child.stdin.end(intro + prompt);
+  // Claude's stdin stays open until its result, so a comment can reach the turn in progress (at its next tool boundary).
+  // codex exec reads one prompt and cannot take more.
+  const claude = provider === 'claude';
+  if (claude) child.stdin.write(userLine(prompt)); else child.stdin.end(intro + prompt);
+  const steer = claude && options.steer ? setInterval(() => {
+    for (const c of options.steer()) {
+      child.stdin.write(userLine('[대표 추가 지시 · 작업 중 전달]\n' + c.text));
+      emit({ type: 'office_steer', comment: c.id, text: c.text });   // 받았다는 표시: 서버가 대기 댓글에서 뺀다
+    }
+  }, 500) : null;
   const translate = codexEvents();
   for await (const line of createInterface({ input: child.stdout, crlfDelay: Infinity })) {
     let raw;
     try { raw = JSON.parse(line); } catch { continue; }
     for (const event of provider === 'codex' ? translate(raw) : [raw]) {
-      if (!event.parent_tool_use_id && event.type === 'system' && event.subtype === 'init') session = event.session_id;
-      if (!event.parent_tool_use_id && isResult(event)) result = event;
-      else emit(event);
+      if (!event.parent_tool_use_id && event.type === 'system' && event.subtype === 'init') { session = event.session_id; started = true; }
+      if (!event.parent_tool_use_id && isResult(event)) {
+        // A comment written just before the result runs as one more turn: the last result is the report, usage adds up.
+        // shortcut: subagent_stats는 마지막 턴 것만 남음, 늦은 댓글 턴이 dev를 또 부르면 dev 횟수가 덜 잡힘.
+        if (result?.model_usage_since_last_result) event.model_usage_since_last_result = addUsage(result.model_usage_since_last_result, event.model_usage_since_last_result);
+        result = event;
+        clearInterval(steer);
+        if (claude) child.stdin.end();
+      } else emit(event);
     }
   }
+  clearInterval(steer);
   const failure = await exit;
   if (!result || (failure && !result.is_error)) result = report(`${provider} (${role.id}) 실행 실패: ${diagnostic.trim() || failure || '최종 보고 없음'}`, true);
   if (options.dashboard && (role.id !== 'pm' || provider === 'codex')) {
@@ -135,10 +168,10 @@ async function runTurn(role, prompt, options, emit) {
       tokens.write += u.cacheCreationInputTokens || 0;
       tokens.out += u.outputTokens || 0;
     }
-    emit({ type: 'office_usage', key: randomUUID(), role: role.id, session, tokens,
+    emit({ type: 'office_usage', key: randomUUID(), role: role.id, session, tokens, provider, ok: !result.is_error,
       model: provider === 'claude' ? models[0]?.[0] : undefined });
   }
-  return { session, result };
+  return { session, result, started };
 }
 
 function requests(text) {
@@ -160,7 +193,7 @@ export async function runOffice(team, id, prompt, options, emit, turn = runTurn)
     '\n이 실행에서는 팀원 호출을 오피스 서버가 담당한다. 맡길 일이 있으면 마지막 응답으로 {"office_delegate":[{"role":"역할 ID","task":"작업 지시"}]} JSON만 출력하고 멈춘다. 서버가 결과를 돌려주면 다음 위임 또는 최종 보고를 한다. Agent, SendMessage, 셸로 팀원을 직접 실행하지 않는다.' : '';
   let resume = options.resume;
   let input = prompt;
-  const workerSessions = new Map();
+  const workerSessions = new Map(Object.entries(options.workers || {}));   // 같은 스레드의 앞 실행에서 쓴 팀원 세션(서버가 넘김)
   for (;;) {
     const { session, result } = await turn(role, input + guide, { ...options, resume, managed }, (e) => {
       if (managed && e.message?.content?.some((c) => c.type === 'text' && requests(c.text))) return;
@@ -175,11 +208,14 @@ export async function runOffice(team, id, prompt, options, emit, turn = runTurn)
       emit(message({ type: 'tool_use', name: 'Agent', id: call, input: { subagent_type: member, description: task, prompt: task } }));
       let answer;
       try {
-        const run = await turn(worker, task, { ...options, managed: true, resume: workerSessions.get(member) }, (e) => {
+        const forward = (e) => {
           if (e.type === 'assistant') emit({ ...e, parent_tool_use_id: call });
           if (e.type === 'office_usage') emit({ ...e, delegated: true });
-        });
-        workerSessions.set(member, run.session);
+        };
+        const start = (resume) => turn(worker, task, { ...options, steer: undefined, managed: true, resume }, forward);
+        let run = await start(workerSessions.get(member));
+        if (workerSessions.has(member) && run.result.is_error && !run.started) run = await start();   // 이어 갈 세션이 없어졌으면 새 세션으로 한 번 더
+        if (run.result.is_error) workerSessions.delete(member); else workerSessions.set(member, run.session);
         answer = run.result;
       } catch (e) { answer = report(e.message, true); }
       emit({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: call, content: answer.result, is_error: answer.is_error }] } });
@@ -203,7 +239,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     let prompt = dashboard ? '' : args.join(' ');
     if (!prompt) { process.stdin.setEncoding('utf8'); for await (const s of process.stdin) prompt += s; }
     if (!prompt.trim()) throw new Error('작업 지시를 인자 또는 표준 입력으로 전달하세요');
-    const result = await runOffice(team, id, prompt, { root, dashboard, resume: dashboard ? args[1] : undefined }, output);
+    const options = { root, dashboard, resume: dashboard ? args[1] : undefined };
+    if (dashboard && process.env.OFFICE_INBOX) options.steer = inbox(process.env.OFFICE_INBOX);
+    if (dashboard && process.env.OFFICE_WORKERS) options.workers = JSON.parse(process.env.OFFICE_WORKERS);
+    const result = await runOffice(team, id, prompt, options, output);
     if (!dashboard) console.log(result.result);
     if (result.is_error) process.exitCode = 1;
   } catch (err) {
