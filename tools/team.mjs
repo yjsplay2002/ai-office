@@ -146,13 +146,13 @@ async function runTurn(role, prompt, options, emit) {
     try { raw = JSON.parse(line); } catch { continue; }
     for (const event of provider === 'codex' ? translate(raw) : [raw]) {
       if (!event.parent_tool_use_id && event.type === 'system' && event.subtype === 'init') { session = event.session_id; started = true; }
+      // Any top-level result ends the input, also the empty one isResult skips: otherwise Claude would wait on stdin forever.
+      if (!event.parent_tool_use_id && event.type === 'result') { clearInterval(steer); if (claude) child.stdin.end(); }
       if (!event.parent_tool_use_id && isResult(event)) {
         // A comment written just before the result runs as one more turn: the last result is the report, usage adds up.
         // shortcut: subagent_stats는 마지막 턴 것만 남음, 늦은 댓글 턴이 dev를 또 부르면 dev 횟수가 덜 잡힘.
         if (result?.model_usage_since_last_result) event.model_usage_since_last_result = addUsage(result.model_usage_since_last_result, event.model_usage_since_last_result);
         result = event;
-        clearInterval(steer);
-        if (claude) child.stdin.end();
       } else emit(event);
     }
   }

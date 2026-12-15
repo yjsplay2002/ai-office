@@ -82,6 +82,8 @@ h4.feed({ kind: 'result', text: '새 결론' }, 5, 1);
 assert.deepEqual(h4.latest('pm').ev.map((e) => e[1]), ['order', 'report', 'report']);   // the memos it repeats become the final report
 assert.ok(h4.latest('pm').ev[1][2].startsWith(long) && h4.latest('pm').ev[1][2].endsWith('둘째 줄'));   // not cut
 assert.equal(h4.latest('pm').ev.at(-1)[2], '새 결론');
+h4.steer(1, '방향 수정', 6);   // 실행 중에 전한 대표 댓글은 그 스레드의 대표 줄이 된다
+assert.deepEqual(h4.thread(1).at(-1), { t: 6, kind: 'order', text: '방향 수정', who: 'ceo' });
 // Threads: a comment run joins its thread; lines come back in time order with their speaker; a cancelled run says 중단.
 const th = h.thread(1);
 assert.deepEqual(th[0], { t: 0, kind: 'order', text: '가격 정해 줘', who: 'ceo' });
