@@ -42,6 +42,8 @@ export function threadStore(file) {
     }
     else if (e.type === 'office_steer') state.pending = state.pending.filter((c) => c.id !== e.comment);   // 진행 중인 실행이 받은 댓글
     else if (e.type === 'system' && e.subtype === 'init') r.session = e.session_id;
+    // A dev moved to the background returns no agentType in its tool_result; its start event names both (task_id = agentId).
+    else if (e.type === 'system' && e.subtype === 'task_started' && e.task_type === 'local_agent' && e.spawn_depth === 1 && e.subagent_type === 'dev') r.devAgent = e.task_id;
     else if (e.type === 'user' && e.tool_use_result?.agentType === 'dev' && e.tool_use_result.agentId) {
       const worker = e.tool_use_result;
       r.devAgent = worker.canContinueAgent !== false && /^[\w-]+$/.test(worker.agentId) ? worker.agentId : null;

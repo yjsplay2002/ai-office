@@ -47,6 +47,7 @@ const message = (content) => ({ type: 'assistant', message: { content: [content]
 const report = (result, error = false) => ({ type: 'result', result, is_error: error, num_turns: 1 });
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const userLine = (text) => JSON.stringify({ type: 'user', message: { role: 'user', content: text } }) + '\n';
+const STEER = '[대표 추가 지시 · 작업 중 전달] 질문이면 지금 바로 답한다. 일하던 팀원은 백그라운드에서 계속 일하고, 끝나면 알림이 온다. 방향이 바뀌면 그 팀원에게 SendMessage로 전하고 같은 일을 새로 맡기지 않는다. 최종 보고는 팀원이 모두 끝난 뒤에 한다.\n';
 const addUsage = (a = {}, b = {}) => {
   const sum = structuredClone(a);
   for (const [model, u] of Object.entries(b)) for (const [k, v] of Object.entries(u)) if (typeof v === 'number') (sum[model] ??= {})[k] = (sum[model][k] || 0) + v;
@@ -119,7 +120,8 @@ async function runTurn(role, prompt, options, emit) {
   const [cmd, ...prefix] = executable(provider);
   const child = spawn(cmd, [...prefix, ...cliArgs(role, options)], {
     cwd: options.root, windowsHide: true, stdio: 'pipe',
-    env: { ...process.env, CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1' },
+    // Without steering nobody needs the PM mid-run, and claude -p stops background agents ~10 min after its input ends: keep them in the foreground.
+    env: { ...process.env, CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: options.steer ? undefined : '1' },
   });
   const exit = new Promise((ok) => {
     child.on('error', (e) => ok(e.message));
@@ -131,12 +133,26 @@ async function runTurn(role, prompt, options, emit) {
   const intro = provider === 'codex' && role.id !== 'pm'
     ? `이 작업에서는 PM이 아니라 ${role.id} 담당이다. 역할 지시서와 위임 수준을 따른다.\n${role.body}\n\n` : '';
   // Claude's stdin stays open until its result, so a comment can reach the turn in progress (at its next tool boundary).
+  // A foreground Agent call would hold that boundary until the member finishes, so a comment first moves running members to the background.
   // codex exec reads one prompt and cannot take more.
   const claude = provider === 'claude';
   if (claude) child.stdin.write(userLine(prompt)); else child.stdin.end(intro + prompt);
+  const front = new Set();   // Agent calls the PM is blocked on
+  let steered = false, tasks = [], shellWait, stopped = false;   // steered: a comment was sent in this turn. tasks: running in the background
+  const members = () => tasks.some((t) => t.task_type === 'local_agent');
+  const control = (request) => child.stdin.write(JSON.stringify({ type: 'control_request', request_id: randomUUID(), request }) + '\n');
+  const release = () => {
+    for (const id of front) control({ subtype: 'background_tasks', tool_use_id: id });
+    front.clear();
+  };
+  const finish = () => { clearInterval(steer); if (claude) child.stdin.end(); };
+  // Only commands (say, a dev server) are left after the report. claude would stay up to ~10 min for them, holding back the report and new comments.
+  const stopShells = () => { stopped = true; clearInterval(steer); for (const t of tasks) control({ subtype: 'stop_task', task_id: t.task_id }); };
   const steer = claude && options.steer ? setInterval(() => {
     for (const c of options.steer()) {
-      child.stdin.write(userLine('[대표 추가 지시 · 작업 중 전달]\n' + c.text));
+      steered = true;
+      release();
+      child.stdin.write(userLine(STEER + c.text));
       emit({ type: 'office_steer', comment: c.id, text: c.text });   // 받았다는 표시: 서버가 대기 댓글에서 뺀다
     }
   }, 500) : null;
@@ -146,17 +162,34 @@ async function runTurn(role, prompt, options, emit) {
     try { raw = JSON.parse(line); } catch { continue; }
     for (const event of provider === 'codex' ? translate(raw) : [raw]) {
       if (!event.parent_tool_use_id && event.type === 'system' && event.subtype === 'init') { session = event.session_id; started = true; }
-      // Any top-level result ends the input, also the empty one isResult skips: otherwise Claude would wait on stdin forever.
-      if (!event.parent_tool_use_id && event.type === 'result') { clearInterval(steer); if (claude) child.stdin.end(); }
+      if (steer && event.type === 'system') {
+        if (event.subtype === 'task_started' && event.task_type === 'local_agent' && event.spawn_depth === 1 && !event.is_backgrounded) {
+          front.add(event.tool_use_id);
+          if (steered) release();   // called before the PM read the comment: it must not wait for this member either
+        }
+        if (event.subtype === 'task_notification') front.delete(event.tool_use_id);
+        if (event.subtype === 'background_tasks_changed') { tasks = event.tasks; if (stopped && !tasks.length) finish(); }
+      }
+      // A top-level result ends the input, also the empty one isResult skips: otherwise Claude would wait on stdin forever.
+      // While members still run in the background it is only an answer; their reports start the PM's next turn.
+      const interim = members();
+      if (!event.parent_tool_use_id && event.type === 'result') {
+        steered = false;
+        clearTimeout(shellWait);
+        if (!tasks.length) finish();
+        else if (!interim && !stopped) shellWait = setTimeout(() => { if (!members()) stopShells(); }, options.shellWait ?? 60000);
+      }
       if (!event.parent_tool_use_id && isResult(event)) {
         // A comment written just before the result runs as one more turn: the last result is the report, usage adds up.
         // shortcut: subagent_stats는 마지막 턴 것만 남음, 늦은 댓글 턴이 dev를 또 부르면 dev 횟수가 덜 잡힘.
         if (result?.model_usage_since_last_result) event.model_usage_since_last_result = addUsage(result.model_usage_since_last_result, event.model_usage_since_last_result);
-        result = event;
+        result = stopped && result ? { ...event, result: result.result, is_error: result.is_error } : event;   // the turn after stopping commands is not the report
+        if (interim) emit({ type: 'office_answer' });   // tells the server to post what the PM just said now, not with the next event
       } else emit(event);
     }
   }
   clearInterval(steer);
+  clearTimeout(shellWait);
   const failure = await exit;
   if (!result || (failure && !result.is_error)) result = report(`${provider} (${role.id}) 실행 실패: ${diagnostic.trim() || failure || '최종 보고 없음'}`, true);
   if (options.dashboard && (role.id !== 'pm' || provider === 'codex')) {

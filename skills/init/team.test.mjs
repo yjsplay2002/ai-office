@@ -23,10 +23,34 @@ const provider = args.includes('-p') ? 'claude' : 'codex';
 const resume = args.indexOf(provider === 'claude' ? '--resume' : 'resume');
 const session = resume >= 0 ? args[resume + 1] : randomUUID();
 // Claude takes JSON lines and stays open until stdin ends; a WAIT prompt answers only after a second line (a comment sent mid-turn).
-const lines = [];
+// A SHELL prompt leaves a command running after its report; stop_task ends it and starts one more turn.
+// A BLOCK prompt is a PM stuck in a foreground Agent call: it reads the comment only after both of its calls are moved to the background.
+const lines = [], moved = [];
+const print = e => console.log(JSON.stringify(e));
+function blocked(m) {
+  const start = id => print({ type: 'system', subtype: 'task_started', task_type: 'local_agent', spawn_depth: 1, is_backgrounded: false, subagent_type: 'dev', task_id: 'agent-' + id, tool_use_id: id });
+  const say = text => { print({ type: 'assistant', message: { content: [{ type: 'text', text }] } }); print({ type: 'result', num_turns: 1, result: text, model_usage_since_last_result: { test: { inputTokens: 10 } } }); };
+  const running = n => print({ type: 'system', subtype: 'background_tasks_changed', tasks: Array(n).fill({ task_type: 'local_agent' }) });
+  if (m.type === 'control_request') { moved.push(m.request.tool_use_id); running(moved.length); }
+  else if (lines.push(m.message.content) === 1) { print({ type: 'system', subtype: 'init', session_id: session }); start('call-1'); }
+  else start('call-2');
+  if (moved.join() !== 'call-1,call-2') return;
+  say('ANSWER ' + lines[1].split('\\n').at(-1));
+  setTimeout(() => { running(0); say('ALL DONE'); }, 300);
+}
 if (provider === 'codex') answer(fs.readFileSync(0, 'utf8'));
 else require('node:readline').createInterface({ input: process.stdin }).on('line', (l) => {
-  lines.push(JSON.parse(l).message.content);
+  const m = JSON.parse(l);
+  if (m.request?.subtype === 'stop_task') {
+    print({ type: 'system', subtype: 'background_tasks_changed', tasks: [] });
+    return print({ type: 'result', num_turns: 1, result: 'stopped ' + m.request.task_id });
+  }
+  if (m.message?.content.includes('SHELL')) {
+    print({ type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 'sh-1', task_type: 'local_bash' }] });
+    return print({ type: 'result', num_turns: 1, result: 'REPORT' });
+  }
+  if (lines[0]?.includes('BLOCK') || m.message?.content.includes('BLOCK')) return blocked(m);
+  lines.push(m.message.content);
   if (lines.length === 1 && !lines[0].includes('WAIT')) answer(lines[0]);
   if (lines.length === 2) answer(lines[0], lines[1]);
 });
@@ -35,7 +59,6 @@ fs.appendFileSync('calls.jsonl', JSON.stringify({ provider, args, prompt, sessio
 const worker = args.includes('--agent') || prompt.includes('아니라 dev 담당');
 const reply = extra ? 'STEERED ' + extra : worker ? 'DEV_REPORT' : prompt.startsWith('[팀원 실행 결과]') ? 'FINAL ' + JSON.parse(prompt.split('\\n')[1])[0].report
   : JSON.stringify({ office_delegate: [{ role: 'dev', task: '작업 "A&B" 확인' }] });
-const print = e => console.log(JSON.stringify(e));
 if (provider === 'claude') {
   print({ type: 'system', subtype: 'init', session_id: session });
   print({ type: 'assistant', message: {content: [{ type: 'text', text: reply }]} });
@@ -119,6 +142,21 @@ try {
   assert.match(after.findLast((e) => e.type === 'result').result, /^STEERED .*\n방향 수정$/);
   assert.ok(!after.some((e) => e._run === 5));
   assert.equal((await api('thread-usage?thread=4')).pending, 0);
+  // 팀원 호출에 막혀 있던 PM도 댓글에 바로 답하고, 최종 보고는 팀원이 끝난 뒤 한 번만 한다
+  await api('staff', { id: 'dev', provider: 'claude', model: 'opus' });
+  await api('run', { prompt: 'BLOCK 긴 작업' });
+  await delay(1000);
+  await api('comment', { thread: 5, text: '어떻게 진행 중?' });
+  await idle();
+  const block = readFileSync(path.join(root, '.office-runs/history.jsonl'), 'utf8').trim().split('\n').map(JSON.parse).filter((e) => e._run === 5);
+  const said = block.findIndex((e) => e.message?.content[0].text === 'ANSWER 어떻게 진행 중?');
+  assert.ok(said > 0 && block[said + 1].type === 'office_answer');
+  assert.deepEqual(block.filter((e) => e.type === 'result').map((e) => [e.result, e.model_usage_since_last_result.test.inputTokens]), [['ALL DONE', 20]]);
+  assert.equal(JSON.parse(readFileSync(path.join(root, '.office-runs/threads.json'), 'utf8')).runs[5].devAgent, 'agent-call-2');
+  // 최종 보고 뒤에 남은 백그라운드 명령은 잠시 기다렸다가 멈추고, 보고는 그대로 둔다
+  const PATH = process.env.PATH;
+  process.env.PATH = bin;
+  try { assert.equal((await runOffice(new Map([['pm', { id: 'pm' }]]), 'pm', 'SHELL', { root, steer: () => [], shellWait: 200 }, () => {})).result, 'REPORT'); } finally { process.env.PATH = PATH; }
   // 넘겨받은 팀원 세션이 사라졌으면 새 세션으로 한 번 더 맡기고, 실패한 세션은 다시 쓰지 않는다
   const turns = [], pmSays = [JSON.stringify({ office_delegate: [{ role: 'dev', task: 'a' }] }), JSON.stringify({ office_delegate: [{ role: 'dev', task: 'b' }] }), 'END'];
   const fake = async (role, input, o) => {

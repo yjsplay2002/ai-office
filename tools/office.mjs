@@ -226,6 +226,7 @@ function attach({ id, pid, prompt, t: started, before = [], thread, title, from,
         try { obj = JSON.parse(l); } catch { send({ type: '_office', log: l, _t: ts }); continue; }
         send({ ...obj, _t: ts });
         if (fresh) progress(obj, ts);
+        if (fresh && obj.type === 'office_answer') { if (pmSay) tg?.progress('💬 ' + pmSay); sayPm(); }   // 팀원이 일하는 동안 PM이 한 답은 바로 보낸다
         if (fresh && obj.type === 'office_steer') answerByComment(th, String(obj.text || ''));   // 실행 중에 전한 댓글도 이 스레드의 '확인'을 닫는다
         // 직원별 토큰은 이 오피스가 띄운 세션만 센다(같은 폴더의 다른 Claude 작업과 섞이지 않게). tools/usage.mjs가 읽는다.
         if (fresh && !agent && obj.type === 'system' && obj.subtype === 'init' && obj.provider !== 'codex' && obj.session_id) appendFileSync(path.join(runDir, 'sessions.txt'), obj.session_id + '\n');
@@ -294,7 +295,7 @@ function comment(thread, text, member, files = [], fromSlack = false) {
   const agent = member === '' ? undefined : member || current || undefined;
   if (!urgent && (active || threads.pending(thread).length)) {
     const item = threads.enqueue(thread, agent, text.trim(), fromSlack);
-    // 같은 담당이 지금 돌고 있으면 그 실행에 바로 전한다. 받으면 office_steer로 대기에서 빠지고, 못 받으면(Codex, 팀원 작업 중, 막 끝남) 끝난 뒤 평소처럼 이어 간다.
+    // 같은 담당이 지금 돌고 있으면 그 실행에 바로 전한다. 받으면 office_steer로 대기에서 빠지고, 못 받으면(Codex나 혼합 팀의 팀원 작업 중, 막 끝남) 끝난 뒤 평소처럼 이어 간다.
     const live = th.ids.find((id) => runs.get(id)?.pid && !runs.get(id).light && runs.get(id).agent === agent);
     if (live != null && threads.pending(thread).every((c) => c.agent === agent)) appendFileSync(path.join(runDir, live + '.in'), JSON.stringify({ id: item.id, text: item.text }) + '\n');
     office({ log: '스레드 ' + thread + ' 댓글 대기', pendingThread: thread });
